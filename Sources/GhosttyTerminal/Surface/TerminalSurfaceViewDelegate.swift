@@ -166,3 +166,108 @@ public protocol TerminalSurfaceLifecycleDelegate: TerminalSurfaceViewDelegate {
     func terminalDidAttachSurface(_ surface: TerminalSurface)
     func terminalDidDetachSurface()
 }
+
+// MARK: - Clipboard read confirmation
+
+/// One MIME-typed clipboard representation. Binary-safe: `data` may contain
+/// non-UTF8 bytes and is never implicitly text, even for a `mime` that looks
+/// text-like.
+public struct TerminalClipboardContent: Sendable {
+    public let mime: String
+    public let data: Data
+
+    public init(mime: String, data: Data) {
+        self.mime = mime
+        self.data = data
+    }
+}
+
+/// The clipboard operation that triggered a
+/// ``TerminalSurfaceClipboardConfirmDelegate`` request. Mirrors
+/// `ghostty_clipboard_request_e`.
+public enum TerminalClipboardRequestKind: Sendable {
+    case paste
+    case osc52Read
+    case osc52Write
+    case kittyRead
+    case kittyWrite
+    case list
+    case unknown
+
+    init(_ raw: ghostty_clipboard_request_e) {
+        switch raw {
+        case GHOSTTY_CLIPBOARD_REQUEST_PASTE: self = .paste
+        case GHOSTTY_CLIPBOARD_REQUEST_OSC_52_READ: self = .osc52Read
+        case GHOSTTY_CLIPBOARD_REQUEST_OSC_52_WRITE: self = .osc52Write
+        case GHOSTTY_CLIPBOARD_REQUEST_KITTY_READ: self = .kittyRead
+        case GHOSTTY_CLIPBOARD_REQUEST_KITTY_WRITE: self = .kittyWrite
+        case GHOSTTY_CLIPBOARD_REQUEST_LIST: self = .list
+        default: self = .unknown
+        }
+    }
+}
+
+/// A clipboard **read** that needs the host's permission before the
+/// requesting program can see the contents — OSC 52 or Kitty clipboard
+/// protocol reads are an exfiltration vector, so libghostty requires an
+/// explicit answer rather than defaulting to allow.
+///
+/// `contents`/`availableMimeTypes` are the values that would be served if
+/// the host allows the request. They exist so a host can show the user what
+/// they're approving; Batty's macOS UI shows only `name`.
+public struct TerminalClipboardConfirmRequest: Sendable {
+    public let kind: TerminalClipboardRequestKind
+    /// The requesting program's identifier, when libghostty can supply one
+    /// (Kitty clipboard protocol only — OSC 52 has no program name). An
+    /// unnamed prompt trains users to click through it, so treat `nil` as
+    /// "unknown program" in UI copy, never omit the confirmation.
+    public let name: String?
+    /// `false` means this specific request can never be remembered (e.g. a
+    /// password-manager-flagged Kitty request) — the host must prompt every
+    /// time regardless of any previously stored answer for this program.
+    public let canRemember: Bool
+    public let contents: [TerminalClipboardContent]
+    public let availableMimeTypes: [String]
+
+    public init(
+        kind: TerminalClipboardRequestKind,
+        name: String?,
+        canRemember: Bool,
+        contents: [TerminalClipboardContent],
+        availableMimeTypes: [String]
+    ) {
+        self.kind = kind
+        self.name = name
+        self.canRemember = canRemember
+        self.contents = contents
+        self.availableMimeTypes = availableMimeTypes
+    }
+}
+
+/// The host's answer to a ``TerminalClipboardConfirmRequest``.
+public enum TerminalClipboardReadDecision: Sendable {
+    /// Serve the request. `remember` is only honored by libghostty when the
+    /// request's `canRemember` was `true`.
+    case allow(remember: Bool)
+    case deny
+}
+
+/// Surfaces a clipboard **read** confirmation to the host so a terminal
+/// program cannot exfiltrate the clipboard without explicit permission.
+///
+/// **Exactly one of `.allow`/`.deny` must reach `decide` for every
+/// request** — libghostty requires an answer and a program issuing the
+/// request hangs until it gets one. `decide` may be called asynchronously
+/// (e.g. after showing a confirmation dialog), and it is safe to call more
+/// than once: the wrapper is on the request's other side too, and denies
+/// automatically if the surface tears down before `decide` is ever called
+/// (see `TerminalSurfaceCoordinator.tearDownSurface`) or if no delegate is
+/// installed at all — a call to `decide` after that point is a no-op rather
+/// than a double free.
+@MainActor
+public protocol TerminalSurfaceClipboardConfirmDelegate: TerminalSurfaceViewDelegate {
+    func terminalDidRequestClipboardReadConfirmation(
+        _ request: TerminalClipboardConfirmRequest,
+        decide: @escaping (TerminalClipboardReadDecision) -> Void
+    )
+}
