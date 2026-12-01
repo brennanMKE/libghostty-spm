@@ -1,8 +1,18 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.2
 import PackageDescription
+
+// Swift 6.2's upcoming features, on for every target so the package builds
+// the same under a host that enables them.
+let swiftSettings: [SwiftSetting] = [
+    .enableUpcomingFeature("NonisolatedNonsendingByDefault"),
+    .enableUpcomingFeature("InferIsolatedConformances"),
+    .enableUpcomingFeature("MemberImportVisibility"),
+    .enableUpcomingFeature("ExistentialAny"),
+]
 
 let package = Package(
     name: "GhosttyKit",
+    defaultLocalization: "en",
     platforms: [
         .iOS(.v15),
         .macOS(.v13),
@@ -16,13 +26,14 @@ let package = Package(
         .library(name: "GhosttyTheme", targets: ["GhosttyTheme"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/Lakr233/MSDisplayLink.git", from: "2.2.0"),
+        .package(url: "https://github.com/Lakr233/DisplayLink.git", from: "3.0.1"),
     ],
     targets: [
         .target(
             name: "GhosttyKit",
             dependencies: ["libghostty"],
             path: "Sources/GhosttyKit",
+            swiftSettings: swiftSettings,
             linkerSettings: [
                 .linkedLibrary("c++"),
                 .linkedFramework("Carbon", .when(platforms: [.macOS])),
@@ -30,32 +41,38 @@ let package = Package(
         ),
         .target(
             name: "GhosttyTerminal",
-            dependencies: ["GhosttyKit", "MSDisplayLink"],
+            dependencies: ["GhosttyKit", "DisplayLink"],
             path: "Sources/GhosttyTerminal",
             resources: [
                 .copy("Resources/Ghostty"),
                 .copy("Resources/terminfo"),
-            ]
+                .process("Resources/Localization"),
+            ],
+            swiftSettings: swiftSettings
         ),
         .target(
             name: "ShellCraftKit",
             dependencies: ["GhosttyTerminal"],
-            path: "Sources/ShellCraftKit"
+            path: "Sources/ShellCraftKit",
+            swiftSettings: swiftSettings
         ),
         .target(
             name: "GhosttyTheme",
             dependencies: ["GhosttyTerminal"],
             path: "Sources/GhosttyTheme",
-            exclude: ["LICENSE"]
+            exclude: ["LICENSE"],
+            swiftSettings: swiftSettings
         ),
         .binaryTarget(
             name: "libghostty",
-            url: "https://github.com/Lakr233/libghostty-spm/releases/download/upstream.c4e16970a803/GhosttyKit.xcframework.zip",
-            checksum: "bd9bba3b95652900e87a6a0f190f33d82a1d8e42d1c0119c330072be361385da"
+            url: "https://github.com/Lakr233/libghostty-spm/releases/download/upstream.4344d66ff2b8/GhosttyKit.xcframework.zip",
+            checksum: "113a9d384005f5c6e9ab36e6cda1994ea98d28d3fb0712153b11584156f16ada"
         ),
         .testTarget(
             name: "GhosttyKitTest",
-            dependencies: ["GhosttyKit", "GhosttyTerminal", "GhosttyTheme", "ShellCraftKit"]
+            dependencies: ["GhosttyKit", "GhosttyTerminal", "GhosttyTheme", "ShellCraftKit"],
+            swiftSettings: swiftSettings
         ),
-    ]
+    ],
+    swiftLanguageModes: [.v6]
 )

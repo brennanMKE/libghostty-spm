@@ -14,23 +14,30 @@
         /// A press the key path already delivered, telling the UITextInput
         /// echo to stay silent.
         var keyHandled = false
+        /// Copy is handled by the view; its repeat and release never reach the core.
+        var touchCopyKeycodes: Set<UInt32> = []
         /// Signatures of keys already delivered this runloop turn by one of
         /// the two paths that can carry a key we register as a `UIKeyCommand`
-        /// (the Ctrl combos, Escape). One physical press can reach us twice —
-        /// `pressesBegan` and the matching command — and which arrives (or
-        /// both) varies by iPadOS version; whichever runs first claims the
-        /// press here.
+        /// (the Ctrl combos, Escape, a modified Return). One physical press
+        /// can reach us twice — `pressesBegan` and the matching command —
+        /// and which arrives (or both) varies by iPadOS version; whichever
+        /// runs first claims the press here.
         var recentKeyCommandDeliveries: Set<String> = []
         /// Keys loaned to the input method this runloop turn. The text input
         /// system claims them through any UITextInput mutation; whatever is
         /// still here when the turn ends is replayed to the surface.
         var pendingInputMethodKeys: [DeferredInputMethodKey] = []
         var inputMethodFlushScheduled = false
+        /// Keys were replayed raw and no UITextInput mutation has arrived
+        /// since. A mutation now is the input method answering late — the
+        /// replay typed those keys twice.
+        var replayedKeysAwaitingClaim = false
         /// Learned once per process — not per view, or every new tab would
         /// re-calibrate: the text input system ignored a loaned key
-        /// outright, so deferred presses must be forwarded to `super` — the
-        /// route that feeds them to the input method on the iPadOS versions
-        /// that do not process hardware keys on their own.
+        /// outright, so deferred presses must be forwarded to it at the
+        /// application — the route that feeds them to the input method on
+        /// the iPadOS versions that do not process hardware keys on their
+        /// own.
         @MainActor static var inputMethodNeedsPressForwarding = false
         /// Set on the first claim: the input method demonstrably hears our
         /// keys. From then on an unclaimed forwarded key is never replayed
@@ -38,15 +45,29 @@
         /// round-trip the keyboard daemon), and replaying a key it is still
         /// composing types it twice.
         @MainActor static var inputMethodProvenResponsive = false
+        /// How long a press given to the text input system waits for the
+        /// input method's claim before an unclaimed flush may replay it raw.
+        /// The claim round-trips the keyboard daemon: on iOS 27 (Pinyin, a
+        /// virtual iPhone) it landed 16–21 ms after the press.
+        static let inputMethodClaimWindow: TimeInterval = 0.25
         /// Presses currently loaned to the input method; their release must
         /// not reach the surface (a replay sends its own synthetic pair).
         var pressesLoanedToInputMethod: Set<UIPress> = []
-        /// Presses whose began was forwarded to `super`; their ended must
-        /// complete there too.
+        /// Presses whose began was forwarded to the text input system;
+        /// their ended must complete there too.
         var pressesForwardedToInputMethod: Set<UIPress> = []
         /// Last hardware modifier flags seen on a `UIKey`. Pointer events
         /// read this when the hover recognizer is not the live source.
         var heldModifierFlags: UIKeyModifierFlags = []
+        /// The held key being repeated, if any. See `startKeyRepeat`.
+        var keyRepeat: KeyRepeat?
+
+        /// A repeating key: the press, whose release ends the repeat and
+        /// whose key each repeat sends, and the timer that sends them.
+        struct KeyRepeat {
+            let press: UIPress
+            let timer: Timer
+        }
     }
 
     /// Software-keyboard visibility and tap-to-toggle state; behavior in
@@ -74,184 +95,55 @@
         let unshiftedCodepoint: UInt32
         let text: String?
         /// The physical press, held for the turn so a calibration flush can
-        /// still hand it to `super` instead of leaking raw text.
+        /// still hand it to the text input system instead of leaking raw text.
         weak var press: UIPress?
-        /// The press has been given to `super` (at press time or by a
-        /// calibration flush); the next unclaimed flush replays it raw
-        /// rather than retrying forever.
+        /// The event the press arrived in. A calibration flush hands a press
+        /// that is still down over with it, as `pressesBegan` would have:
+        /// handed over with none, the iOS 27 input method never claimed the
+        /// process's first deferred key and it reached the shell raw; with
+        /// its event it was claimed 20 ms later.
+        weak var event: UIPressesEvent?
+        /// The press has been given to the text input system (at press
+        /// time or by a calibration flush); the next unclaimed flush
+        /// replays it raw rather than retrying forever.
         var forwardAttempted: Bool
+        /// When the press was given to the text input system. Its claim is
+        /// waited for until `inputMethodClaimWindow` past this, whatever
+        /// flush comes first — see `replayUnclaimedInputMethodKeys`.
+        var forwardedAt: TimeInterval?
     }
 
     extension UITerminalView {
-        /// Ctrl combos the text input system would otherwise interpret
-        /// itself: as a `UITextInput` first responder, the view hands
-        /// hardware keys to UIKit's text machinery, which consumes most
-        /// Ctrl+letter chords (its emacs-style bindings) before
-        /// `pressesBegan` ever fires. Registering them as key commands with
-        /// priority over system behavior is the only reliable claim — the
-        /// same route Blink and SwiftTerm take.
-        private static let controlKeyCommandInputs: [String] = {
-            var inputs = (UInt8(ascii: "a") ... UInt8(ascii: "z")).map {
-                String(UnicodeScalar($0))
-            }
-            inputs += (UInt8(ascii: "0") ... UInt8(ascii: "9")).map {
-                String(UnicodeScalar($0))
-            }
-            inputs += [" ", "-", "=", "[", "]", "\\", ";", "'", ",", ".", "/", "`"]
-            return inputs
-        }()
-
-        private static let controlKeyCommands: [UIKeyCommand] =
-            controlKeyCommandInputs.map { input in
-                let command = UIKeyCommand(
-                    input: input,
-                    modifierFlags: .control,
-                    action: #selector(handleControlKeyCommand(_:))
-                )
-                command.wantsPriorityOverSystemBehavior = true
-                return command
-            }
-
-        /// Escape, which the text input system also handles itself: for a
-        /// `UITextInput` first responder UIKit's system behaviour for a
-        /// hardware Escape is to end editing — the view resigns, the keyboard
-        /// (and the accessory bar over it) drops — and that runs before
-        /// `pressesBegan` ever sees the key. A terminal cannot give Escape
-        /// away, so it is claimed the same way as the Ctrl combos, under
-        /// every modifier set a program might bind (Cmd-Escape stays with
-        /// the system).
-        ///
-        /// Catalyst needs this just the same. It has no software keyboard to
-        /// drop, but the end-editing behaviour is the text input system's,
-        /// not the keyboard's: an unclaimed Escape resigns the view there
-        /// too, the press never reaches `pressesBegan`, and every key after
-        /// it goes nowhere until the next click.
-        private static let escapeKeyCommands: [UIKeyCommand] = {
-            let modifierSets: [UIKeyModifierFlags] = [
-                [], .shift, .control, .alternate,
-                [.shift, .control], [.shift, .alternate], [.control, .alternate],
-                [.shift, .control, .alternate],
-            ]
-            return modifierSets.map { flags in
-                let command = UIKeyCommand(
-                    input: UIKeyCommand.inputEscape,
-                    modifierFlags: flags,
-                    action: #selector(handleEscapeKeyCommand(_:))
-                )
-                command.wantsPriorityOverSystemBehavior = true
-                return command
-            }
-        }()
-
-        // Catalyst included: its text-input system also swallows Ctrl+letter
-        // before `pressesBegan` (the Control press itself arrives, the letter
-        // never does), and the key command is the only route left. The
-        // per-runloop claim below dedupes against a press on systems that
-        // deliver both.
-        //
-        // UIKit asks for this list on every key event, so it can change with
-        // the view's state: while a composition is on screen every key is the
-        // input method's (Escape cancels it — see `TerminalIMEComposition`),
-        // and the Escape commands step aside so the press takes the deferral
-        // path in `pressesBegan` as it always did.
-        override open var keyCommands: [UIKeyCommand]? {
-            var commands = super.keyCommands ?? []
-            commands.append(contentsOf: Self.controlKeyCommands)
-            if !inputHandler.hasMarkedText {
-                commands.append(contentsOf: Self.escapeKeyCommands)
-            }
-            return commands
-        }
-
-        @objc private func handleControlKeyCommand(_ command: UIKeyCommand) {
-            guard let input = command.input, input.count == 1,
-                  let character = input.first,
-                  let press = TerminalKeyPress(
-                      typing: character,
-                      modifiers: TerminalInputModifiers(from: command.modifierFlags)
-                  )
-            else { return }
-            guard claimKeyCommandDelivery(
-                input: input,
-                modifierFlags: command.modifierFlags
-            ) else { return }
-            TerminalDebugLog.log(
-                .input,
-                "uikit key command input=\(TerminalDebugLog.describe(input)) mods=0x\(String(command.modifierFlags.rawValue, radix: 16))"
-            )
-            // A chord, not typing: it closes an open composition the way a
-            // hardware press would, and takes the shared key path.
-            if inputHandler.hasMarkedText {
-                inputHandler.unmarkText()
-            }
-            _ = surface?.sendKey(press)
-        }
-
-        /// The Escape command's action: the key goes to the surface as a
-        /// press, exactly as `pressesBegan` would have sent it, and the view
-        /// stays first responder. The command is not offered while text is
-        /// marked (see `keyCommands`), so no composition is open here.
-        @objc private func handleEscapeKeyCommand(_ command: UIKeyCommand) {
-            guard claimKeyCommandDelivery(
-                input: UIKeyCommand.inputEscape,
-                modifierFlags: command.modifierFlags
-            ) else { return }
-            TerminalDebugLog.log(
-                .input,
-                "uikit key command input=escape mods=0x\(String(command.modifierFlags.rawValue, radix: 16))"
-            )
-            _ = surface?.sendKey(TerminalKeyPress(
-                .escape,
-                modifiers: TerminalInputModifiers(from: command.modifierFlags)
-            ))
-        }
-
-        /// Whether this path gets to deliver a key that is also registered
-        /// as a `UIKeyCommand` (a Ctrl combo, Escape). Whichever of
-        /// `pressesBegan` / the key command runs first wins the press; the
-        /// entry expires at the end of the runloop turn, before the key can
-        /// physically repeat.
-        func claimKeyCommandDelivery(
-            input: String,
-            modifierFlags: UIKeyModifierFlags
-        ) -> Bool {
-            let relevant = modifierFlags.intersection(
-                [.control, .shift, .alternate, .command]
-            )
-            let signature = "\(input.lowercased())|\(relevant.rawValue)"
-            guard !hardwareKeyboard.recentKeyCommandDeliveries.contains(signature) else {
-                TerminalDebugLog.log(
-                    .input,
-                    "uikit key delivery deduped signature=\(signature)"
-                )
-                return false
-            }
-            hardwareKeyboard.recentKeyCommandDeliveries.insert(signature)
-            DispatchQueue.main.async { [weak self] in
-                self?.hardwareKeyboard.recentKeyCommandDeliveries.remove(signature)
-            }
-            return true
-        }
-
         override open func pressesBegan(
             _ presses: Set<UIPress>,
-            with event: UIPressesEvent?
+            with event: UIPressesEvent?,
         ) {
             #if targetEnvironment(macCatalyst)
                 for press in presses {
                     guard let key = press.key else { continue }
-                    handleKeyPress(key, action: GHOSTTY_ACTION_PRESS)
+                    if !TerminalKeyRepeat.isModifier(usage: UInt16(key.keyCode.rawValue)) {
+                        stopKeyRepeat()
+                    }
+                    guard handleKeyPress(key, action: GHOSTTY_ACTION_PRESS) else { continue }
+                    startKeyRepeat(for: press)
                 }
             #else
                 var forwardedToInputMethod: Set<UIPress> = []
                 for press in presses {
                     guard let key = press.key else { continue }
+                    // Only the most recent key repeats, as on every desktop:
+                    // a new key down ends the old repeat. A modifier going
+                    // down leaves it alone — shift pressed mid-repeat does not
+                    // stop the letter.
+                    if !TerminalKeyRepeat.isModifier(usage: UInt16(key.keyCode.rawValue)) {
+                        stopKeyRepeat()
+                    }
                     if shouldDeferKeyToInputMethod(key) {
                         TerminalDebugLog.log(
                             .input,
-                            "uikit key deferred to input method code=\(key.keyCode.rawValue) marked=\(inputHandler.hasMarkedText) lang=\(textInputMode?.primaryLanguage ?? "nil") forwarding=\(HardwareKeyboardState.inputMethodNeedsPressForwarding)"
+                            "uikit key deferred to input method code=\(key.keyCode.rawValue) marked=\(inputHandler.hasMarkedText) lang=\(textInputMode?.primaryLanguage ?? "nil") forwarding=\(HardwareKeyboardState.inputMethodNeedsPressForwarding)",
                         )
-                        deferKeyToInputMethod(key, press: press, action: GHOSTTY_ACTION_PRESS)
+                        deferKeyToInputMethod(key, press: press, event: event, action: GHOSTTY_ACTION_PRESS)
                         hardwareKeyboard.pressesLoanedToInputMethod.insert(press)
                         if HardwareKeyboardState.inputMethodNeedsPressForwarding {
                             hardwareKeyboard.pressesForwardedToInputMethod.insert(press)
@@ -259,23 +151,37 @@
                         }
                         continue
                     }
-                    handleKeyPress(key, action: GHOSTTY_ACTION_PRESS)
+                    // Caps Lock switches the input source in the text input
+                    // system, which only sees a press that reaches it.
+                    guard handleKeyPress(key, action: GHOSTTY_ACTION_PRESS) else {
+                        TerminalDebugLog.log(
+                            .input,
+                            "uikit key ignored by surface, forwarded to text input system code=\(key.keyCode.rawValue)",
+                        )
+                        hardwareKeyboard.pressesForwardedToInputMethod.insert(press)
+                        forwardedToInputMethod.insert(press)
+                        continue
+                    }
+                    startKeyRepeat(for: press)
                 }
-                // `super` is how UIKit feeds an unhandled press to the text
-                // input system on the iPadOS versions that do not process
+                // The text input system takes an unhandled press at the
+                // application, on the iPadOS versions that do not process
                 // hardware keys before presses dispatch.
                 if !forwardedToInputMethod.isEmpty {
-                    super.pressesBegan(forwardedToInputMethod, with: event)
+                    forwardPressesToTextInputSystem(forwardedToInputMethod, phase: .began, with: event)
                 }
             #endif
         }
 
         override open func pressesEnded(
             _ presses: Set<UIPress>,
-            with event: UIPressesEvent?
+            with event: UIPressesEvent?,
         ) {
             #if targetEnvironment(macCatalyst)
                 for press in presses {
+                    if press === hardwareKeyboard.keyRepeat?.press {
+                        stopKeyRepeat()
+                    }
                     guard let key = press.key else { continue }
                     handleKeyPress(key, action: GHOSTTY_ACTION_RELEASE)
                 }
@@ -283,14 +189,16 @@
             #else
                 var forwardedToInputMethod: Set<UIPress> = []
                 for press in presses {
+                    if press === hardwareKeyboard.keyRepeat?.press {
+                        stopKeyRepeat()
+                    }
+                    if hardwareKeyboard.pressesForwardedToInputMethod.remove(press) != nil {
+                        forwardedToInputMethod.insert(press)
+                    }
                     if hardwareKeyboard.pressesLoanedToInputMethod.remove(press) != nil {
                         // The surface never saw this press (a replayed key
                         // carries its own synthetic release), so it gets no
-                        // release either — but a began that went to `super`
-                        // must complete there.
-                        if hardwareKeyboard.pressesForwardedToInputMethod.remove(press) != nil {
-                            forwardedToInputMethod.insert(press)
-                        }
+                        // release either.
                         continue
                     }
                     guard let key = press.key else { continue }
@@ -298,23 +206,71 @@
                 }
                 hardwareKeyboard.keyHandled = false
                 if !forwardedToInputMethod.isEmpty {
-                    super.pressesEnded(forwardedToInputMethod, with: event)
+                    forwardPressesToTextInputSystem(forwardedToInputMethod, phase: .ended, with: event)
                 }
             #endif
         }
 
         override open func pressesCancelled(
             _ presses: Set<UIPress>,
-            with event: UIPressesEvent?
+            with event: UIPressesEvent?,
         ) {
             hardwareKeyboard.keyHandled = false
+            if presses.contains(where: { $0 === hardwareKeyboard.keyRepeat?.press }) {
+                stopKeyRepeat()
+            }
             #if !targetEnvironment(macCatalyst)
                 for press in presses {
                     hardwareKeyboard.pressesLoanedToInputMethod.remove(press)
                     hardwareKeyboard.pressesForwardedToInputMethod.remove(press)
                 }
             #endif
-            super.pressesCancelled(presses, with: event)
+            forwardPressesToTextInputSystem(presses, phase: .cancelled, with: event)
+        }
+
+        /// The surface has no use for a press changing — only its began and
+        /// ended carry a key — and the default implementation walks the
+        /// responder chain (see `forwardPressesToTextInputSystem`).
+        override open func pressesChanged(
+            _ presses: Set<UIPress>,
+            with event: UIPressesEvent?,
+        ) {
+            forwardPressesToTextInputSystem(presses, phase: .changed, with: event)
+        }
+
+        private enum ForwardedPressPhase {
+            case began
+            case changed
+            case ended
+            case cancelled
+        }
+
+        /// Hands presses the surface did not take to the text input system,
+        /// which reads them at `UIApplication` (`_handleKeyboardPressEvent:`,
+        /// behind its `pressesBegan`) — the end of the responder chain.
+        ///
+        /// Never `super`: that walks the chain, and inside a SwiftUI host the
+        /// walk passes SwiftUI's own key-press responder, whose forward on
+        /// iPadOS 26.0 lands back on the hosting view below it. The press
+        /// circled the terminal's container → hosting view → key-press
+        /// responder thousands of times and the main thread overflowed its stack
+        /// (`EXC_BAD_ACCESS`, "Thread stack size exceeded due to excessive
+        /// recursion") on a Caps Lock, a bare modifier, a language key — any
+        /// press the surface left alone. Nothing between the view and the
+        /// application has a use for these presses: the surface already
+        /// declined them, and they are the text input system's.
+        private func forwardPressesToTextInputSystem(
+            _ presses: Set<UIPress>,
+            phase: ForwardedPressPhase,
+            with event: UIPressesEvent?,
+        ) {
+            let application = UIApplication.shared
+            switch phase {
+            case .began: application.pressesBegan(presses, with: event)
+            case .changed: application.pressesChanged(presses, with: event)
+            case .ended: application.pressesEnded(presses, with: event)
+            case .cancelled: application.pressesCancelled(presses, with: event)
+            }
         }
 
         #if !targetEnvironment(macCatalyst)
@@ -327,28 +283,29 @@
                     characters: key.characters,
                     hasMarkedText: inputHandler.hasMarkedText,
                     inputModeUsesComposition: TerminalIMEComposition
-                        .languageUsesComposition(textInputMode?.primaryLanguage)
+                        .languageUsesComposition(textInputMode?.primaryLanguage),
                 )
             }
         #endif
 
+        @discardableResult
         func handleKeyPress(
             _ key: UIKey,
-            action: ghostty_input_action_e
-        ) {
+            action: ghostty_input_action_e,
+        ) -> Bool {
             notePointerModifierFlags(key.modifierFlags)
-            guard let surface else {
+            guard surface != nil else {
                 TerminalDebugLog.log(.input, "uikit key ignored: missing surface")
-                return
+                return false
             }
 
             let filteredModifierFlags = filteredModifierFlags(for: key)
             let isCommandModified = filteredModifierFlags.contains(.command)
             let mods = TerminalInputModifiers(from: filteredModifierFlags)
-            let keyboardZoomDirection = commandZoomDirection(
+            let keyboardFontSizeAction = commandFontSizeAction(
                 for: key,
                 action: action,
-                filteredModifierFlags: filteredModifierFlags
+                filteredModifierFlags: filteredModifierFlags,
             )
 
             if action == GHOSTTY_ACTION_PRESS,
@@ -359,7 +316,7 @@
 
             TerminalDebugLog.log(
                 .input,
-                "uikit key action=\(TerminalDebugLog.describe(action)) code=\(key.keyCode.rawValue) chars=\(TerminalDebugLog.describe(key.characters)) ignoring=\(TerminalDebugLog.describe(key.charactersIgnoringModifiers)) mods=0x\(String(filteredModifierFlags.rawValue, radix: 16)) marked=\(inputHandler.hasMarkedText)"
+                "uikit key action=\(TerminalDebugLog.describe(action)) code=\(key.keyCode.rawValue) chars=\(TerminalDebugLog.describe(key.characters)) ignoring=\(TerminalDebugLog.describe(key.charactersIgnoringModifiers)) mods=0x\(String(filteredModifierFlags.rawValue, radix: 16)) marked=\(inputHandler.hasMarkedText)",
             )
 
             var keyEvent = ghostty_input_key_s()
@@ -371,7 +328,7 @@
             // translate the documented HID usage value from UIKey into the
             // corresponding AppKit keycode here.
             keyEvent.keycode = TerminalHardwareKeyRouter.appKitKeyCodeForUIKit(
-                usage: UInt16(key.keyCode.rawValue)
+                usage: UInt16(key.keyCode.rawValue),
             )
             keyEvent.composing = inputHandler.hasMarkedText
 
@@ -381,12 +338,11 @@
             keyEvent.consumed_mods = TerminalInputModifiers(from: consumedFlags).ghosttyMods
 
             guard action == GHOSTTY_ACTION_PRESS || action == GHOSTTY_ACTION_REPEAT else {
-                _ = surface.sendKeyEvent(keyEvent)
-                return
+                return sendInputKeyEvent(keyEvent)
             }
 
             let filteredIgnoringModifiers = TerminalInputText.filteredFunctionKeyText(
-                key.charactersIgnoringModifiers
+                key.charactersIgnoringModifiers,
             )
 
             if let codepoint = filteredIgnoringModifiers?.unicodeScalars.first {
@@ -394,25 +350,26 @@
             }
 
             // The key command fallback may have sent this very key already
-            // (see `controlKeyCommands` and `escapeKeyCommands`); on systems
+            // (see `controlKeyCommands`, `escapeKeyCommands` and
+            // `modifiedReturnKeyCommands`); on systems
             // that deliver both, the first claim wins and this press stays
             // silent.
             if action == GHOSTTY_ACTION_PRESS,
                let input = keyCommandInput(for: key, filteredModifierFlags: filteredModifierFlags),
                !claimKeyCommandDelivery(
                    input: input,
-                   modifierFlags: filteredModifierFlags
+                   modifierFlags: filteredModifierFlags,
                )
             {
-                return
+                return true
             }
 
             guard !isCommandModified else {
-                _ = surface.sendKeyEvent(keyEvent)
-                if let keyboardZoomDirection {
-                    scheduleViewportRefreshAfterKeyboardZoom(keyboardZoomDirection)
+                let consumed = sendInputKeyEvent(keyEvent)
+                if let keyboardFontSizeAction {
+                    scheduleViewportRefreshAfterKeyboardZoom(keyboardFontSizeAction)
                 }
-                return
+                return consumed
             }
 
             var derivedText = TerminalInputText.filteredFunctionKeyText(key.characters)
@@ -431,20 +388,21 @@
                 derivedText = filteredIgnoringModifiers
             }
 
-            guard let text = derivedText, !text.isEmpty else {
-                _ = surface.sendKeyEvent(keyEvent)
-                return
+            // Return, Tab, Escape and Backspace still read as control bytes;
+            // the encoder derives them from the key with every modifier.
+            guard let text = TerminalInputText.keyEventText(derivedText) else {
+                return sendInputKeyEvent(keyEvent)
             }
 
-            text.withCString { ptr in
+            return text.withCString { ptr in
                 keyEvent.text = ptr
-                _ = surface.sendKeyEvent(keyEvent)
+                return sendInputKeyEvent(keyEvent)
             }
         }
 
         func shouldSuppressUIKeyInput(
             for key: UIKey,
-            isCommandModified: Bool
+            isCommandModified: Bool,
         ) -> Bool {
             guard !isCommandModified else { return false }
             // Ctrl and Alt combos travel the key path above, which already
@@ -465,14 +423,25 @@
         /// both paths claim with. Nil for every other key.
         private func keyCommandInput(
             for key: UIKey,
-            filteredModifierFlags: UIKeyModifierFlags
+            filteredModifierFlags: UIKeyModifierFlags,
         ) -> String? {
             if key.keyCode == .keyboardEscape,
                !filteredModifierFlags.contains(.command)
             {
                 return UIKeyCommand.inputEscape
             }
+            if key.keyCode == .keyboardReturnOrEnter || key.keyCode == .keypadEnter,
+               !filteredModifierFlags.contains(.command),
+               !filteredModifierFlags.isDisjoint(with: [.shift, .control, .alternate])
+            {
+                return "\r"
+            }
             guard filteredModifierFlags.contains(.control) else { return nil }
+            // Backspace reports \u{8} or \u{7F} depending on the system;
+            // the Control Backspace command claims it as \u{8}.
+            if key.keyCode == .keyboardDeleteOrBackspace {
+                return "\u{8}"
+            }
             return TerminalInputText.filteredFunctionKeyText(key.charactersIgnoringModifiers)
         }
 
@@ -497,57 +466,39 @@
             return flags
         }
 
-        private func commandZoomDirection(
+        /// The font-size binding a Cmd press would run under Ghostty's
+        /// default keybinds, for the viewport refresh below. The size itself
+        /// is tracked where every key meets the surface
+        /// (`TerminalSurface.sendKeyEvent`), and only when Ghostty confirms
+        /// the binding.
+        private func commandFontSizeAction(
             for key: UIKey,
             action: ghostty_input_action_e,
-            filteredModifierFlags: UIKeyModifierFlags
-        ) -> KeyboardZoomDirection? {
+            filteredModifierFlags: UIKeyModifierFlags,
+        ) -> TerminalFontSizeAction? {
             guard action == GHOSTTY_ACTION_PRESS || action == GHOSTTY_ACTION_REPEAT else {
                 return nil
             }
             guard filteredModifierFlags.contains(.command) else { return nil }
-
-            let candidates = [
+            return TerminalFontSizeAction(commandKeyCharacters: [
                 key.characters,
                 key.charactersIgnoringModifiers,
-            ]
-            if candidates.contains(where: { $0 == "+" || $0 == "=" }) {
-                return .increase
-            }
-            if candidates.contains(where: { $0 == "-" || $0 == "_" }) {
-                return .decrease
-            }
-            return nil
+            ])
         }
 
         private func scheduleViewportRefreshAfterKeyboardZoom(
-            _ direction: KeyboardZoomDirection
+            _ action: TerminalFontSizeAction,
         ) {
             TerminalDebugLog.log(
                 .actions,
-                "keyboard zoom shortcut direction=\(direction.rawValue)"
+                "keyboard zoom shortcut action=\(action)",
             )
-            #if !targetEnvironment(macCatalyst)
-                switch direction {
-                case .increase:
-                    fontZoom.currentFontSize = min(fontZoom.currentFontSize + 1, Self.maxFontSize)
-                case .decrease:
-                    fontZoom.currentFontSize = max(fontZoom.currentFontSize - 1, Self.minFontSize)
-                }
-            #endif
 
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 core.synchronizeMetrics()
-                refreshTextInputGeometry(
-                    reason: "keyboard-zoom-\(direction.rawValue)"
-                )
+                refreshTextInputGeometry(reason: "keyboard-zoom")
             }
-        }
-
-        private enum KeyboardZoomDirection: String {
-            case increase
-            case decrease
         }
     }
 
@@ -556,42 +507,59 @@
             func deferKeyToInputMethod(
                 _ key: UIKey,
                 press: UIPress?,
-                action: ghostty_input_action_e
+                event: UIPressesEvent?,
+                action: ghostty_input_action_e,
             ) {
+                let forwarding = HardwareKeyboardState.inputMethodNeedsPressForwarding
                 let mods = TerminalInputModifiers(from: filteredModifierFlags(for: key))
                 var consumedFlags = key.modifierFlags
                 consumedFlags.remove(.control)
                 consumedFlags.remove(.command)
 
                 let unshifted = TerminalInputText.filteredFunctionKeyText(
-                    key.charactersIgnoringModifiers
+                    key.charactersIgnoringModifiers,
                 )?.unicodeScalars.first?.value ?? 0
 
                 hardwareKeyboard.pendingInputMethodKeys.append(DeferredInputMethodKey(
                     action: action,
                     keycode: TerminalHardwareKeyRouter.appKitKeyCodeForUIKit(
-                        usage: UInt16(key.keyCode.rawValue)
+                        usage: UInt16(key.keyCode.rawValue),
                     ),
                     mods: mods.ghosttyMods,
                     consumedMods: TerminalInputModifiers(from: consumedFlags).ghosttyMods,
                     unshiftedCodepoint: unshifted,
                     text: TerminalInputText.filteredFunctionKeyText(key.characters),
                     press: press,
+                    event: event,
                     // Forwarded at press time whenever calibration already
                     // happened; only then may an unclaimed flush replay raw.
-                    forwardAttempted: HardwareKeyboardState.inputMethodNeedsPressForwarding
+                    forwardAttempted: forwarding,
+                    forwardedAt: forwarding ? CACurrentMediaTime() : nil,
                 ))
-                scheduleInputMethodKeyFlush()
+                // A forwarded press is the input method's for a claim window;
+                // an unforwarded one is the calibration's question — does
+                // the system hand presses to the input method itself? — and
+                // that answer is due within the turn.
+                scheduleInputMethodKeyFlush(after: forwarding ? HardwareKeyboardState.inputMethodClaimWindow : 0)
             }
 
             /// The text input system spoke — every loaned key was heard.
             /// Called from each UITextInput mutation entry point.
             func claimPendingInputMethodKeys() {
+                if hardwareKeyboard.replayedKeysAwaitingClaim {
+                    // The input method answered after the flush already
+                    // replayed its keys (Korean commits can trail the flush).
+                    // It is responsive: stop replaying, or every later key
+                    // types twice.
+                    hardwareKeyboard.replayedKeysAwaitingClaim = false
+                    HardwareKeyboardState.inputMethodProvenResponsive = true
+                    TerminalDebugLog.log(.input, "input method answered after a replay; no more replays")
+                }
                 guard !hardwareKeyboard.pendingInputMethodKeys.isEmpty else { return }
                 HardwareKeyboardState.inputMethodProvenResponsive = true
                 TerminalDebugLog.log(
                     .input,
-                    "input method claimed \(hardwareKeyboard.pendingInputMethodKeys.count) deferred key(s)"
+                    "input method claimed \(hardwareKeyboard.pendingInputMethodKeys.count) deferred key(s)",
                 )
                 hardwareKeyboard.pendingInputMethodKeys.removeAll()
             }
@@ -613,48 +581,69 @@
 
             private func replayUnclaimedInputMethodKeys() {
                 guard !hardwareKeyboard.pendingInputMethodKeys.isEmpty else { return }
-                let keys = hardwareKeyboard.pendingInputMethodKeys
-                hardwareKeyboard.pendingInputMethodKeys.removeAll()
+                // A press forwarded less than a claim window ago is still the
+                // input method's, whichever key this flush was scheduled for:
+                // a flush due for an earlier key replayed the next one 12 ms
+                // after its forward and 9 ms before the claim, and it typed
+                // twice. Such presses stay pending until their own window
+                // closes; any claim before then takes them as it always did.
+                let now = CACurrentMediaTime()
+                let window = HardwareKeyboardState.inputMethodClaimWindow
+                let isWaiting: (DeferredInputMethodKey) -> Bool = { key in
+                    key.forwardedAt.map { now - $0 < window } ?? false
+                }
+                let waiting = hardwareKeyboard.pendingInputMethodKeys.filter(isWaiting)
+                let keys = hardwareKeyboard.pendingInputMethodKeys.filter { !isWaiting($0) }
+                hardwareKeyboard.pendingInputMethodKeys = waiting
+                if let earliest = waiting.compactMap(\.forwardedAt).min() {
+                    scheduleInputMethodKeyFlush(after: max(0, earliest + window - now))
+                }
+                guard !keys.isEmpty else { return }
 
                 // The system never handed these presses to the input method
                 // on its own — calibrate to forwarding, and give these very
-                // presses to `super` right now: the input method can still
-                // compose them, so nothing leaks into the shell. Only keys
-                // whose forward has already been tried fall through to the
-                // raw replay below.
+                // presses to the text input system right now: the input
+                // method can still compose them, so nothing leaks into the
+                // shell. Only keys whose forward has already been tried fall
+                // through to the raw replay below.
                 let retriable = keys.filter { !$0.forwardAttempted }
                 if !retriable.isEmpty {
                     if !HardwareKeyboardState.inputMethodNeedsPressForwarding {
                         HardwareKeyboardState.inputMethodNeedsPressForwarding = true
                         TerminalDebugLog.log(
                             .input,
-                            "text input system ignored the loan; forwarding deferred presses to super from now on"
+                            "text input system ignored the loan; forwarding deferred presses to the text input system from now on",
                         )
                     }
                     hardwareKeyboard.pendingInputMethodKeys = keys.map { key in
                         var retried = key
                         retried.forwardAttempted = true
+                        retried.forwardedAt = now
                         return retried
-                    }
+                    } + waiting
                     for key in retriable {
                         guard let press = key.press else { continue }
                         if hardwareKeyboard.pressesLoanedToInputMethod.contains(press) {
-                            // Still held down: its ended will complete at
-                            // `super` through the forwarded set.
+                            // Still held down: its ended will complete at the
+                            // text input system through the forwarded set.
+                            // The event goes with it while it still carries
+                            // the press — it is what the input method reads.
                             hardwareKeyboard.pressesForwardedToInputMethod.insert(press)
-                            super.pressesBegan([press], with: nil)
+                            let event = key.event.flatMap { $0.allPresses.contains(press) ? $0 : nil }
+                            forwardPressesToTextInputSystem([press], phase: .began, with: event)
                         } else {
-                            // Already released — hand `super` the whole
-                            // pair so the input method sees a full press.
-                            super.pressesBegan([press], with: nil)
-                            super.pressesEnded([press], with: nil)
+                            // Already released — hand the text input system
+                            // the whole pair so the input method sees a full
+                            // press.
+                            forwardPressesToTextInputSystem([press], phase: .began, with: nil)
+                            forwardPressesToTextInputSystem([press], phase: .ended, with: nil)
                         }
                     }
                     // The claim decides their fate — and it round-trips the
                     // keyboard daemon, so give it real time instead of one
                     // runloop turn. Costs a one-time delay on the process's
                     // first key when no input method is listening at all.
-                    scheduleInputMethodKeyFlush(after: 0.25)
+                    scheduleInputMethodKeyFlush(after: window)
                     return
                 }
 
@@ -669,16 +658,17 @@
                 else {
                     TerminalDebugLog.log(
                         .input,
-                        "dropping \(keys.count) unclaimed key(s): input method owns them (proven=\(HardwareKeyboardState.inputMethodProvenResponsive) marked=\(inputHandler.hasMarkedText))"
+                        "dropping \(keys.count) unclaimed key(s): input method owns them (proven=\(HardwareKeyboardState.inputMethodProvenResponsive) marked=\(inputHandler.hasMarkedText))",
                     )
                     return
                 }
 
-                guard let surface else { return }
+                guard surface != nil else { return }
                 TerminalDebugLog.log(
                     .input,
-                    "input method left \(keys.count) key(s) unclaimed, replaying"
+                    "input method left \(keys.count) key(s) unclaimed, replaying",
                 )
+                hardwareKeyboard.replayedKeysAwaitingClaim = true
                 for key in keys {
                     var keyEvent = ghostty_input_key_s()
                     keyEvent.action = key.action
@@ -690,19 +680,120 @@
                     if let text = key.text, !text.isEmpty {
                         text.withCString { ptr in
                             keyEvent.text = ptr
-                            _ = surface.sendKeyEvent(keyEvent)
+                            _ = sendInputKeyEvent(keyEvent)
                         }
                     } else {
-                        _ = surface.sendKeyEvent(keyEvent)
+                        _ = sendInputKeyEvent(keyEvent)
                     }
                     // The matching release: pressesEnded skips loaned
                     // presses, so the pair completes here.
                     var release = keyEvent
                     release.action = GHOSTTY_ACTION_RELEASE
                     release.text = nil
-                    _ = surface.sendKeyEvent(release)
+                    _ = sendInputKeyEvent(release)
                 }
             }
         }
     #endif
+
+    // MARK: - Key repeat
+
+    /// UIKit sends one `pressesBegan` for a held key and nothing more until
+    /// it goes up; the repeat is the text input system's, and it does not
+    /// reach the terminal for every key. On iOS it only produces one for a
+    /// key that reached it, and the terminal keeps every key off that path
+    /// (it would echo each one back as `insertText` / `deleteBackward`), so
+    /// a held key — Delete, an arrow, a letter — typed exactly once. On Mac
+    /// Catalyst it repeats every key that types text, but a held arrow,
+    /// Home or F5 typed once all the same: the text input system spends
+    /// those repeats on moves through the UITextInput document. The repeat
+    /// is generated here instead, as `GHOSTTY_ACTION_REPEAT` events, which
+    /// both of ghostty's key encoders write like a press (and the Kitty one
+    /// reports as a repeat when the program asked for event types) — on
+    /// Catalyst only for a key that types no text, since a repeat generated
+    /// on top of the system's would type every held character twice.
+    extension UITerminalView {
+        /// Starts repeating the key `press` just sent, when
+        /// `TerminalKeyRepeat` says it repeats.
+        func startKeyRepeat(for press: UIPress) {
+            guard let key = press.key else { return }
+            let modifierFlags = filteredModifierFlags(for: key)
+            #if targetEnvironment(macCatalyst)
+                let isRepeatedBySystem = TerminalKeyRepeat.typesText(
+                    charactersIgnoringModifiers: key.charactersIgnoringModifiers,
+                )
+            #else
+                let isRepeatedBySystem = false
+            #endif
+            guard TerminalKeyRepeat.repeats(
+                usage: UInt16(key.keyCode.rawValue),
+                isCommandModified: modifierFlags.contains(.command),
+                isKeyCommand: keyCommandInput(for: key, filteredModifierFlags: modifierFlags) != nil,
+                isRepeatedBySystem: isRepeatedBySystem,
+            ) else { return }
+
+            stopKeyRepeat()
+            let timing = keyRepeatTiming
+            let timer = Timer(
+                fire: Date(timeIntervalSinceNow: timing.initialDelay),
+                interval: timing.interval,
+                repeats: true,
+            ) { [weak self] timer in
+                guard let self else { return timer.invalidate() }
+                MainActor.assumeIsolated {
+                    self.sendKeyRepeat()
+                }
+            }
+            // `.common`, so a repeat keeps going while a scroll is
+            // tracking.
+            RunLoop.main.add(timer, forMode: .common)
+            hardwareKeyboard.keyRepeat = .init(press: press, timer: timer)
+        }
+
+        func stopKeyRepeat() {
+            hardwareKeyboard.keyRepeat?.timer.invalidate()
+            hardwareKeyboard.keyRepeat = nil
+        }
+
+        private func sendKeyRepeat() {
+            // The release normally ends the repeat. Should it never
+            // arrive, losing focus or the surface still does, instead of
+            // a key that types forever — and so do keys going to another
+            // window: on the Mac the view stays its own window's first
+            // responder while another window or app has the keyboard, and
+            // the release goes there.
+            guard let key = hardwareKeyboard.keyRepeat?.press.key,
+                  isFirstResponder,
+                  isTakingHardwareKeys,
+                  surface != nil
+            else { return stopKeyRepeat() }
+            handleKeyPress(key, action: GHOSTTY_ACTION_REPEAT)
+        }
+
+        /// Whether hardware keys come to this view's window: the key window
+        /// of a scene the user is in.
+        private var isTakingHardwareKeys: Bool {
+            guard let window, window.isKeyWindow else { return false }
+            return (window.windowScene?.activationState ?? .foregroundActive) == .foregroundActive
+        }
+
+        /// On the Mac, the user's Key Repeat setting, read off AppKit's
+        /// `NSEvent` — loaded in every Catalyst process, though not
+        /// importable from one. iOS exposes the setting to no app.
+        private var keyRepeatTiming: (initialDelay: TimeInterval, interval: TimeInterval) {
+            #if targetEnvironment(macCatalyst)
+                let event: AnyObject? = NSClassFromString("NSEvent")
+                func read(_ name: String) -> TimeInterval? {
+                    guard let event, event.responds(to: NSSelectorFromString(name)) else { return nil }
+                    return event.value(forKey: name) as? TimeInterval
+                }
+                return TerminalKeyRepeat.timing(
+                    systemDelay: read("keyRepeatDelay"),
+                    systemInterval: read("keyRepeatInterval"),
+                )
+            #else
+                return (TerminalKeyRepeat.initialDelay, TerminalKeyRepeat.interval)
+            #endif
+        }
+    }
 #endif

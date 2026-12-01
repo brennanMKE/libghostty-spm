@@ -17,6 +17,16 @@ import GhosttyKit
 public final class TerminalSurface {
     private var surface: ghostty_surface_t?
     private var hasBeenFreed = false
+    /// Told about every font-size action this surface performed, whichever
+    /// path it came by: a host's binding action, a pinch, Cmd+=/-/0 on a
+    /// hardware keyboard, a host's `sendKey`. Ghostty cannot report the
+    /// resulting size, so the coordinator keeps it (`TerminalFontSize`).
+    var onFontSizeAction: ((TerminalFontSizeAction) -> Void)?
+    /// A precision scroll went to the surface: `y`, positive toward the
+    /// scrollback. Every one goes through here, a host's included, so the
+    /// view can bring a viewport left between rows back to a row
+    /// (`TerminalSmoothScrollSettler`).
+    var onPrecisionScroll: ((Double) -> Void)?
 
     init(_ surface: ghostty_surface_t) {
         self.surface = surface
@@ -34,26 +44,57 @@ public final class TerminalSurface {
             TerminalDebugLog.log(.input, "surface key ignored: missing surface")
             return false
         }
+        // Asked before the key goes in: the binding check reads the
+        // surface's keybind state, which performing the key can move on.
+        let fontSizeAction = fontSizeAction(forKey: event)
         let result = ghostty_surface_key(s, event)
         TerminalDebugLog.log(
             .input,
-            "surface key action=\(TerminalDebugLog.describe(event.action)) keycode=\(event.keycode) mods=0x\(String(event.mods.rawValue, radix: 16)) consumed=0x\(String(event.consumed_mods.rawValue, radix: 16)) text=\(terminalKeyText(event)) composing=\(event.composing) result=\(result)"
+            "surface key action=\(TerminalDebugLog.describe(event.action)) keycode=\(event.keycode) mods=0x\(String(event.mods.rawValue, radix: 16)) consumed=0x\(String(event.consumed_mods.rawValue, radix: 16)) text=\(terminalKeyText(event)) composing=\(event.composing) result=\(result)",
         )
+        if result, let fontSizeAction {
+            onFontSizeAction?(fontSizeAction)
+        }
         return result
     }
 
+    /// Pastes text into the surface. This is the text path: ghostty treats
+    /// it as a paste, wrapping it in bracketed-paste markers for a program
+    /// that asked for them. Keystrokes go through ``sendKey(_:)``.
     @discardableResult
-    public func sendText(_ text: String) -> Bool {
+    public func paste(text: String) -> Bool {
         guard let s = surface else {
             TerminalDebugLog.log(.input, "surface text ignored: missing surface")
             return false
         }
         TerminalDebugLog.log(
             .input,
-            "surface text=\(TerminalDebugLog.describe(text))"
+            "surface text=\(TerminalDebugLog.describe(text))",
         )
         text.withCString { cStr in
             ghostty_surface_text(s, cStr, UInt(text.utf8.count))
+        }
+        return true
+    }
+
+    /// Pastes text the way a clipboard paste goes: paste protection reads it
+    /// first, and text it flags as unsafe — a newline for a program without
+    /// bracketed paste — reaches the host as a
+    /// ``TerminalClipboardConfirmationRequest`` and lands only if allowed.
+    /// For text the user has not read, such as a drop. ``paste(text:)``
+    /// sends without asking.
+    @discardableResult
+    public func pasteWithProtection(text: String) -> Bool {
+        guard let s = surface else {
+            TerminalDebugLog.log(.input, "surface protected paste ignored: missing surface")
+            return false
+        }
+        TerminalDebugLog.log(
+            .input,
+            "surface protected paste text=\(TerminalDebugLog.describe(text))",
+        )
+        text.withCString { cStr in
+            ghostty_surface_paste_text(s, cStr, UInt(text.utf8.count))
         }
         return true
     }
@@ -62,7 +103,7 @@ public final class TerminalSurface {
     public func sendMouseButton(
         state: ghostty_input_mouse_state_e,
         button: ghostty_input_mouse_button_e,
-        modifiers: TerminalInputModifiers = []
+        modifiers: TerminalInputModifiers = [],
     ) -> Bool {
         sendMouseButton(state: state, button: button, mods: modifiers.ghosttyMods)
     }
@@ -71,7 +112,7 @@ public final class TerminalSurface {
     public func sendMouseButton(
         state: ghostty_input_mouse_state_e,
         button: ghostty_input_mouse_button_e,
-        mods: ghostty_input_mods_e
+        mods: ghostty_input_mods_e,
     ) -> Bool {
         guard let s = surface else {
             TerminalDebugLog.log(.input, "surface mouse button ignored: missing surface")
@@ -80,7 +121,7 @@ public final class TerminalSurface {
         let result = ghostty_surface_mouse_button(s, state, button, mods)
         TerminalDebugLog.log(
             .input,
-            "surface mouseButton state=\(TerminalDebugLog.describe(state)) button=\(button.rawValue) mods=0x\(String(mods.rawValue, radix: 16)) result=\(result)"
+            "surface mouseButton state=\(TerminalDebugLog.describe(state)) button=\(button.rawValue) mods=0x\(String(mods.rawValue, radix: 16)) result=\(result)",
         )
         return result
     }
@@ -88,7 +129,7 @@ public final class TerminalSurface {
     public func sendMousePos(
         x: Double,
         y: Double,
-        modifiers: TerminalInputModifiers = []
+        modifiers: TerminalInputModifiers = [],
     ) {
         sendMousePos(x: x, y: y, mods: modifiers.ghosttyMods)
     }
@@ -100,7 +141,7 @@ public final class TerminalSurface {
         }
         TerminalDebugLog.log(
             .input,
-            "surface mousePos x=\(String(format: "%.2f", x)) y=\(String(format: "%.2f", y)) mods=0x\(String(mods.rawValue, radix: 16))"
+            "surface mousePos x=\(String(format: "%.2f", x)) y=\(String(format: "%.2f", y)) mods=0x\(String(mods.rawValue, radix: 16))",
         )
         ghostty_surface_mouse_pos(s, x, y, mods)
     }
@@ -108,7 +149,7 @@ public final class TerminalSurface {
     public func sendMouseScroll(
         x: Double,
         y: Double,
-        mods: TerminalScrollModifiers = TerminalScrollModifiers(precision: true)
+        mods: TerminalScrollModifiers = TerminalScrollModifiers(precision: true),
     ) {
         sendMouseScroll(x: x, y: y, mods: mods.rawValue)
     }
@@ -120,9 +161,12 @@ public final class TerminalSurface {
         }
         TerminalDebugLog.log(
             .input,
-            "surface scroll x=\(String(format: "%.2f", x)) y=\(String(format: "%.2f", y)) mods=0x\(String(mods, radix: 16))"
+            "surface scroll x=\(String(format: "%.2f", x)) y=\(String(format: "%.2f", y)) mods=0x\(String(mods, radix: 16))",
         )
         ghostty_surface_mouse_scroll(s, x, y, mods)
+        if TerminalScrollModifiers(rawValue: mods).precision, y != 0 {
+            onPrecisionScroll?(y)
+        }
     }
 
     /// Whether the application currently owns the mouse (DEC 1000/1002/1003).
@@ -162,8 +206,11 @@ public final class TerminalSurface {
         }
         TerminalDebugLog.log(
             .actions,
-            "binding action=\(TerminalDebugLog.describe(action)) result=\(result)"
+            "binding action=\(TerminalDebugLog.describe(action)) result=\(result)",
         )
+        if result, let fontSizeAction = TerminalFontSizeAction(bindingAction: action) {
+            onFontSizeAction?(fontSizeAction)
+        }
         return result
     }
 
@@ -213,7 +260,7 @@ public final class TerminalSurface {
         }
         TerminalDebugLog.log(
             .metrics,
-            "surface contentScale x=\(String(format: "%.2f", x)) y=\(String(format: "%.2f", y))"
+            "surface contentScale x=\(String(format: "%.2f", x)) y=\(String(format: "%.2f", y))",
         )
         ghostty_surface_set_content_scale(s, x, y)
     }
@@ -256,6 +303,10 @@ public final class TerminalSurface {
         let text: String
         let offsetStart: UInt32
         let offsetLength: UInt32
+        /// The selection's top-left cell in view points: the viewport's
+        /// top-left when the selection starts above it, negative when none
+        /// of it is on screen.
+        var topLeftX: Double = -1
     }
 
     public func hasSelection() -> Bool {
@@ -289,7 +340,7 @@ public final class TerminalSurface {
             return SelectionResult(
                 text: "",
                 offsetStart: out.offset_start,
-                offsetLength: out.offset_len
+                offsetLength: out.offset_len,
             )
         }
 
@@ -298,12 +349,13 @@ public final class TerminalSurface {
         let text = String(decoding: bytes, as: UTF8.self)
         TerminalDebugLog.log(
             .input,
-            "surface readSelection bytes=\(text.utf8.count) lines=\(TerminalInputText.lineCount(in: text)) offset=\(out.offset_start)+\(out.offset_len)"
+            "surface readSelection bytes=\(text.utf8.count) lines=\(TerminalInputText.lineCount(in: text)) offset=\(out.offset_start)+\(out.offset_len)",
         )
         return SelectionResult(
             text: text,
             offsetStart: out.offset_start,
-            offsetLength: out.offset_len
+            offsetLength: out.offset_len,
+            topLeftX: out.tl_px_x,
         )
     }
 
@@ -319,7 +371,7 @@ public final class TerminalSurface {
         }
         TerminalDebugLog.log(
             .ime,
-            "surface imePoint x=\(String(format: "%.2f", x)) y=\(String(format: "%.2f", y)) width=\(String(format: "%.2f", w)) height=\(String(format: "%.2f", h))"
+            "surface imePoint x=\(String(format: "%.2f", x)) y=\(String(format: "%.2f", y)) width=\(String(format: "%.2f", w)) height=\(String(format: "%.2f", h))",
         )
         return (x, y, w, h)
     }
@@ -330,8 +382,7 @@ public final class TerminalSurface {
         struct QuicklookWordResult {
             let word: String
             /// Linear cell index of the word's first cell in the viewport grid
-            /// (`row * columns + column`); the grid position to use, see
-            /// `TerminalSelectionAnchor`.
+            /// (`row * columns + column`); the grid position to use.
             let offsetStart: UInt32
             let offsetLength: UInt32
             // tl_px_x / tl_px_y are reported in host points (view coordinates),
@@ -368,14 +419,14 @@ public final class TerminalSurface {
             }
             TerminalDebugLog.log(
                 .input,
-                "surface quicklookWord word=\(TerminalDebugLog.describe(word)) offset=\(out.offset_start)+\(out.offset_len) pointX=\(String(format: "%.2f", out.tl_px_x)) pointY=\(String(format: "%.2f", out.tl_px_y))"
+                "surface quicklookWord word=\(TerminalDebugLog.describe(word)) offset=\(out.offset_start)+\(out.offset_len) pointX=\(String(format: "%.2f", out.tl_px_x)) pointY=\(String(format: "%.2f", out.tl_px_y))",
             )
             return QuicklookWordResult(
                 word: word,
                 offsetStart: out.offset_start,
                 offsetLength: out.offset_len,
                 pointX: out.tl_px_x,
-                pointY: out.tl_px_y
+                pointY: out.tl_px_y,
             )
         }
 
@@ -393,7 +444,7 @@ public final class TerminalSurface {
             let contains = wordStart >= selectionStart && wordEnd <= selectionEnd
             TerminalDebugLog.log(
                 .input,
-                "surface selectionContainsQuicklookWord=\(contains) selection=\(selected.offsetStart)+\(selected.offsetLength) word=\(word.offsetStart)+\(word.offsetLength)"
+                "surface selectionContainsQuicklookWord=\(contains) selection=\(selected.offsetStart)+\(selected.offsetLength) word=\(word.offsetStart)+\(word.offsetLength)",
             )
             return contains
         }
@@ -429,7 +480,7 @@ public final class TerminalSurface {
         guard let ptr = str.ptr, str.len > 0 else { return nil }
         return String(
             decoding: UnsafeRawBufferPointer(start: ptr, count: Int(str.len)),
-            as: UTF8.self
+            as: UTF8.self,
         )
     }
 

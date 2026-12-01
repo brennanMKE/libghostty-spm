@@ -25,13 +25,13 @@
                 self,
                 selector: #selector(applicationDidEnterBackground),
                 name: UIApplication.didEnterBackgroundNotification,
-                object: nil
+                object: nil,
             )
             NotificationCenter.default.addObserver(
                 self,
                 selector: #selector(applicationDidBecomeActive),
                 name: UIApplication.didBecomeActiveNotification,
-                object: nil
+                object: nil,
             )
             // Scene-based apps activate scene-first; on cold launch the
             // app-level notification can precede this view's registration.
@@ -40,24 +40,85 @@
                 self,
                 selector: #selector(applicationDidBecomeActive),
                 name: UIScene.didActivateNotification,
-                object: nil
+                object: nil,
             )
+            // With several scenes (iPad multi-window, Stage Manager) one can
+            // go to the background while the app stays foreground, so the
+            // app-level notifications never fire for it. These follow this
+            // view's own scene; the handlers ignore every other scene.
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(sceneDidEnterBackground),
+                name: UIScene.didEnterBackgroundNotification,
+                object: nil,
+            )
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(sceneWillEnterForeground),
+                name: UIScene.willEnterForegroundNotification,
+                object: nil,
+            )
+        }
+
+        /// Whether this view's scene is on screen, `nil` when the view has no
+        /// scene to ask (detached, or an app without scenes). An inactive
+        /// foreground scene still counts: Stage Manager shows every window
+        /// but the key one as `foregroundInactive`.
+        var isWindowSceneForeground: Bool? {
+            guard let scene = window?.windowScene else { return nil }
+            switch scene.activationState {
+            case .foregroundActive, .foregroundInactive:
+                return true
+            default:
+                return false
+            }
         }
 
         func syncApplicationActiveState() {
             core.setApplicationActive(
-                UIApplication.shared.applicationState == .active
+                isWindowSceneForeground
+                    ?? (UIApplication.shared.applicationState == .active),
             )
+        }
+
+        private func isOwnScene(_ notification: Notification) -> Bool {
+            guard let scene = notification.object as? UIScene else { return false }
+            return scene === window?.windowScene
         }
 
         @objc func applicationDidEnterBackground(_: Notification) {
             TerminalDebugLog.log(.lifecycle, "application did enter background")
+            suspendForBackground()
+        }
+
+        @objc func sceneDidEnterBackground(_ notification: Notification) {
+            guard isOwnScene(notification) else { return }
+            TerminalDebugLog.log(.lifecycle, "scene did enter background")
+            suspendForBackground()
+        }
+
+        private func suspendForBackground() {
             stopMomentumScrolling(sendTerminalEndEvent: false)
+            dismissTouchSelection()
+            stopKeyRepeat()
             core.setApplicationActive(false)
         }
 
         @objc func applicationDidBecomeActive(_: Notification) {
             TerminalDebugLog.log(.lifecycle, "application did become active")
+            updateDisplayScale()
+            updateColorScheme()
+            // Another scene activating says nothing about this one: a view
+            // whose scene is still in the background stays suspended.
+            core.setApplicationActive(isWindowSceneForeground ?? true)
+        }
+
+        /// A scene can come back on screen without activating (a Stage
+        /// Manager window that is not the key one), so the activation
+        /// notification above would never resume it.
+        @objc func sceneWillEnterForeground(_ notification: Notification) {
+            guard isOwnScene(notification) else { return }
+            TerminalDebugLog.log(.lifecycle, "scene will enter foreground")
             updateDisplayScale()
             updateColorScheme()
             core.setApplicationActive(true)
@@ -67,7 +128,7 @@
             super.didMoveToWindow()
             TerminalDebugLog.log(
                 .lifecycle,
-                "didMoveToWindow attached=\(window != nil)"
+                "didMoveToWindow attached=\(window != nil)",
             )
             updateDisplayScale()
             if window != nil {
@@ -91,7 +152,6 @@
                     core.synchronizeMetrics()
                 }
                 updateColorScheme()
-                core.startDisplayLink()
                 core.requestImmediateTick()
                 // Defer sublayer frame and metrics sync to the next runloop
                 // so that AutoLayout has resolved final bounds.
@@ -112,7 +172,11 @@
                 // The surface survives on purpose: this detach may be a
                 // cover's temporary one, and the view's own teardown frees
                 // the surface when the terminal really goes away.
+                dismissTouchSelection()
                 cancelReportedPointerButton()
+                // The momentum link retains this view and would keep
+                // scrolling a detached surface until the fling decays.
+                stopMomentumScrolling(sendTerminalEndEvent: false)
                 core.stopDisplayLink()
             }
         }
@@ -121,10 +185,14 @@
             super.layoutSubviews()
             TerminalDebugLog.log(
                 .metrics,
-                "layoutSubviews bounds=\(NSCoder.string(for: bounds))"
+                "layoutSubviews bounds=\(NSCoder.string(for: bounds))",
             )
             updateSublayerFrames()
             core.fitToSize()
+            refreshTouchSelection()
+            #if !targetEnvironment(macCatalyst)
+                systemScrollSyncFromEngine()
+            #endif
         }
 
         /// The scale used when neither the window nor the trait collection can
@@ -135,17 +203,17 @@
         /// falls back to as well.
         static var fallbackDisplayScale: CGFloat {
             #if os(visionOS)
-            2.0
+                2.0
             #else
-            UIScreen.main.nativeScale
+                UIScreen.main.nativeScale
             #endif
         }
 
         func resolvedDisplayScale() -> CGFloat {
             #if !os(visionOS)
-            if let screen = window?.screen {
-                return screen.nativeScale
-            }
+                if let screen = window?.screen {
+                    return screen.nativeScale
+                }
             #endif
             if traitCollection.displayScale > 0 {
                 return traitCollection.displayScale
@@ -157,7 +225,7 @@
             let scale = resolvedDisplayScale()
             TerminalDebugLog.log(
                 .metrics,
-                "updateDisplayScale scale=\(String(format: "%.2f", scale))"
+                "updateDisplayScale scale=\(String(format: "%.2f", scale))",
             )
             contentScaleFactor = scale
             layer.contentsScale = scale
@@ -193,7 +261,8 @@
             layer.masksToBounds = true
             guard let sublayers = layer.sublayers else { return }
             let frame = sublayerFrame
-            for sublayer in sublayers {
+            // UIKit owns the layers of subviews used for text input and menus.
+            for sublayer in sublayers where !(sublayer.delegate is UIView) {
                 sublayer.frame = frame
                 sublayer.contentsScale = scale
             }
@@ -203,7 +272,7 @@
             let scale = resolvedDisplayScale()
             guard let sublayers = layer.sublayers else { return }
             let frame = sublayerFrame
-            for sublayer in sublayers {
+            for sublayer in sublayers where !(sublayer.delegate is UIView) {
                 if sublayer.contentsScale != scale {
                     sublayer.contentsScale = scale
                 }
@@ -218,12 +287,12 @@
         }
 
         override open func traitCollectionDidChange(
-            _ previousTraitCollection: UITraitCollection?
+            _ previousTraitCollection: UITraitCollection?,
         ) {
             super.traitCollectionDidChange(previousTraitCollection)
             updateDisplayScale()
             if traitCollection.hasDifferentColorAppearance(
-                comparedTo: previousTraitCollection
+                comparedTo: previousTraitCollection,
             ) {
                 updateColorScheme()
             }
@@ -238,7 +307,7 @@
                let viewState = delegate as? TerminalViewState,
                viewState.controller === controller
             {
-                viewState.adopt(terminalColorScheme: scheme)
+                viewState.adoptSoon(terminalColorScheme: scheme)
             } else {
                 controller?.setColorScheme(scheme)
             }
@@ -265,6 +334,7 @@
                 // "this view owns the visible keyboard" and must drop here.
                 softwareKeyboard.isVisible = false
             #endif
+            stopKeyRepeat()
             core.setFocus(false)
             focusBridge.onFocusChange?(false)
             return result

@@ -34,36 +34,40 @@ public final class InMemoryTerminalSession: @unchecked Sendable {
     public init(
         write: @escaping @Sendable (Data) -> Void,
         resize: @escaping @Sendable (InMemoryTerminalViewport) -> Void,
-        suppressesPixelOnlyResizes: Bool = false
+        suppressesPixelOnlyResizes: Bool = false,
     ) {
         writeHandler = write
         resizeHandler = resize
         self.suppressesPixelOnlyResizes = suppressesPixelOnlyResizes
         surfaceAccess = InMemoryTerminalSurfaceAccess(
             write: Self.writeToSurface,
+            replay: Self.replayToSurface,
             processExit: Self.reportProcessExit,
-            tick: Self.tickApp
+            tick: Self.tickApp,
         )
     }
 
     /// Test seam: the surface handed to `setSurface` is a stand-in, so every
-    /// C call on it is injected, and the tick defaults to a no-op.
+    /// C call on it is injected, and the tick defaults to a no-op. A replay
+    /// goes to `surfaceWrite` unless `surfaceReplay` is given.
     init(
         write: @escaping @Sendable (Data) -> Void,
         resize: @escaping @Sendable (InMemoryTerminalViewport) -> Void,
         suppressesPixelOnlyResizes: Bool = false,
         surfaceWrite: @escaping InMemoryTerminalSurfaceAccess.Write,
+        surfaceReplay: InMemoryTerminalSurfaceAccess.Write? = nil,
         processExit: @escaping InMemoryTerminalSurfaceAccess.ProcessExit =
             InMemoryTerminalSession.reportProcessExit,
-        tick: @escaping InMemoryTerminalSurfaceAccess.Tick = { _ in }
+        tick: @escaping InMemoryTerminalSurfaceAccess.Tick = { _ in },
     ) {
         writeHandler = write
         resizeHandler = resize
         self.suppressesPixelOnlyResizes = suppressesPixelOnlyResizes
         surfaceAccess = InMemoryTerminalSurfaceAccess(
             write: surfaceWrite,
+            replay: surfaceReplay ?? surfaceWrite,
             processExit: processExit,
-            tick: tick
+            tick: tick,
         )
     }
 
@@ -73,7 +77,7 @@ public final class InMemoryTerminalSession: @unchecked Sendable {
         surfaceAccess.setSurface(surface)
         TerminalDebugLog.log(
             .lifecycle,
-            "in-memory session surface=\(surface == nil ? "nil" : "set")"
+            "in-memory session surface=\(surface == nil ? "nil" : "set")",
         )
     }
 
@@ -81,7 +85,7 @@ public final class InMemoryTerminalSession: @unchecked Sendable {
         guard surfaceAccess.clearSurface(ifMatches: expectedSurface) else {
             TerminalDebugLog.log(
                 .lifecycle,
-                "in-memory session clear skipped expected=\(expectedSurface == nil ? "nil" : "set") current=\(surfaceAccess.currentSurface == nil ? "nil" : "set")"
+                "in-memory session clear skipped expected=\(expectedSurface == nil ? "nil" : "set") current=\(surfaceAccess.currentSurface == nil ? "nil" : "set")",
             )
             return
         }
@@ -104,8 +108,8 @@ public final class InMemoryTerminalSession: @unchecked Sendable {
     /// Each row is its own read, `(VIEWPORT, EXACT (0, y))` to
     /// `(VIEWPORT, EXACT (columns - 1, y))`: a single read over the whole
     /// viewport unwraps a soft-wrapped row into its neighbour's line, and
-    /// `TerminalSelectionAnchor` indexes these lines by viewport row. This
-    /// reads exactly the visible rows and ignores scrollback. Empty viewports
+    /// callers index these lines by viewport row. This reads exactly the
+    /// visible rows and ignores scrollback. Empty viewports
     /// return an empty string.
     ///
     /// Thread-safe: keeps the surface alive for the duration of the read,
@@ -115,21 +119,21 @@ public final class InMemoryTerminalSession: @unchecked Sendable {
             let size = ghostty_surface_size(surface)
             guard size.columns > 0 else { return "" }
             var lines: [String] = []
-            for row in 0..<UInt32(size.rows) {
+            for row in 0 ..< UInt32(size.rows) {
                 let selection = ghostty_selection_s(
                     top_left: ghostty_point_s(
                         tag: GHOSTTY_POINT_VIEWPORT,
                         coord: GHOSTTY_POINT_COORD_EXACT,
                         x: 0,
-                        y: row
+                        y: row,
                     ),
                     bottom_right: ghostty_point_s(
                         tag: GHOSTTY_POINT_VIEWPORT,
                         coord: GHOSTTY_POINT_COORD_EXACT,
                         x: UInt32(size.columns) - 1,
-                        y: row
+                        y: row,
                     ),
-                    rectangle: false
+                    rectangle: false,
                 )
 
                 var out = ghostty_text_s()
@@ -158,7 +162,7 @@ public final class InMemoryTerminalSession: @unchecked Sendable {
             widthPixels: size.widthPixels,
             heightPixels: size.heightPixels,
             cellWidthPixels: size.cellWidthPixels,
-            cellHeightPixels: size.cellHeightPixels
+            cellHeightPixels: size.cellHeightPixels,
         ))
     }
 
@@ -170,13 +174,98 @@ public final class InMemoryTerminalSession: @unchecked Sendable {
     /// cannot block the caller or the main thread. Bytes that arrive before a
     /// surface attaches are buffered (oldest dropped past a 1 MiB cap) and
     /// flushed on attach — hosts do not need to hold their connection until
-    /// the first viewport report.
+    /// the first viewport report. Bytes still queued when a surface is torn
+    /// down go to the next one too.
     public func receive(_ data: Data) {
         surfaceAccess.enqueueWrite(data)
         TerminalDebugLog.log(
             .output,
-            "terminal <- host \(TerminalDebugLog.describe(data))"
+            "terminal <- host \(TerminalDebugLog.describe(data))",
         )
+    }
+
+    /// Enqueue reconstructed history: bytes the terminal has seen before, fed
+    /// again to rebuild its state — a snapshot restored into a new surface, a
+    /// session reattached to a daemon, a screen brought up to date after the
+    /// host held output back.
+    ///
+    /// The bytes take the same serial queue as ``receive(_:)`` and keep their
+    /// place among the live output around them. They are parsed exactly as
+    /// live output is; only the replies they would trigger — device
+    /// attributes, status and cursor reports, OSC 10/11 colour queries,
+    /// title reports — are dropped where they are produced
+    /// (`ghostty_surface_write_buffer_replay`). Those queries were answered
+    /// when the bytes were live; a second answer reaches the shell as typed
+    /// input. The replies are generated on Ghostty's IO thread some time
+    /// after the write returns, so a host cannot filter them reliably in its
+    /// `write` closure, which is why this is a separate entry point.
+    ///
+    /// One call is one write to the surface, parsed with the terminal lock
+    /// held (the parser lets go of it only to hand a message to a full
+    /// mailbox), so a replay that starts with a reset goes from the old
+    /// screen to the new one without the renderer drawing the blank state
+    /// between. Pass a whole screen in one call.
+    ///
+    /// A replay received with no surface attached waits for the next one
+    /// like any other output, and is exempt from the 1 MiB cap that bounds
+    /// live output there: cutting the front off a reconstruction leaves a
+    /// state that never existed.
+    public func receiveReplay(_ data: Data) {
+        guard !data.isEmpty else { return }
+        surfaceAccess.enqueueReplay(data)
+        TerminalDebugLog.log(
+            .output,
+            "terminal <- host replay bytes=\(data.count)",
+        )
+    }
+
+    /// Drops every byte passed to ``receive(_:)`` or ``receiveReplay(_:)``
+    /// that the terminal has not started parsing, and returns how many.
+    ///
+    /// For a host that keeps the terminal's state somewhere else and is
+    /// about to replace the screen with a replay of it: output queued for a
+    /// surface that is not drawing (the app is in the background, the view
+    /// is hidden) would otherwise be parsed first, every title and bell in
+    /// it going through the app mailbox a tick at a time, only to be
+    /// overwritten. The write a surface is parsing when this is called runs
+    /// to its end, and a queued ``finish(exitCode:runtimeMilliseconds:)``
+    /// stays queued. Queries in the dropped bytes are never answered.
+    @discardableResult
+    public func discardPendingOutput() -> Int {
+        let dropped = surfaceAccess.discardPendingOutput()
+        TerminalDebugLog.log(.output, "pending output discarded bytes=\(dropped)")
+        return dropped
+    }
+
+    /// Bytes passed to ``receive(_:)`` or ``receiveReplay(_:)`` that the
+    /// terminal has not parsed yet.
+    ///
+    /// `receive(_:)` never blocks, so a transport faster than the parser
+    /// queues output here without limit while a surface is attached. A host
+    /// that can pause its source reads this, or registers
+    /// ``setOutputBacklogHandler(highWater:lowWater:_:)``, to apply
+    /// backpressure.
+    public var pendingOutputByteCount: Int {
+        surfaceAccess.pendingByteCount
+    }
+
+    /// Calls `handler(true)` once unparsed output reaches `highWater` bytes
+    /// and `handler(false)` once it falls back to `lowWater` or below — the
+    /// moments for a host to pause and resume its transport. The handler runs
+    /// on whichever thread crossed the mark (a `receive(_:)` caller or the
+    /// session's output queue), outside the session's lock. A new handler
+    /// replaces the previous one and starts unbacklogged, so it hears `true`
+    /// straight away when the backlog is already past `highWater`; `nil`
+    /// removes it.
+    public func setOutputBacklogHandler(
+        highWater: Int,
+        lowWater: Int,
+        _ handler: (@Sendable (_ isBacklogged: Bool) -> Void)?,
+    ) {
+        precondition(lowWater < highWater, "lowWater must be below highWater")
+        surfaceAccess.setBacklogObserver(handler.map {
+            .init(highWater: highWater, lowWater: lowWater, handler: $0)
+        })
     }
 
     /// Feed a UTF-8 string into the terminal from the host backend.
@@ -192,7 +281,7 @@ public final class InMemoryTerminalSession: @unchecked Sendable {
     public func sendInput(_ data: Data) {
         TerminalDebugLog.log(
             .input,
-            "host <- direct input \(TerminalDebugLog.describe(data))"
+            "host <- direct input \(TerminalDebugLog.describe(data))",
         )
         writeHandler(data)
     }
@@ -201,29 +290,30 @@ public final class InMemoryTerminalSession: @unchecked Sendable {
 
     /// Enqueue a host-managed process exit after all previously received data.
     /// Like that data, an exit that arrives before a surface attaches waits
-    /// for the next one and is delivered after the buffered bytes.
+    /// for the next one, in the same order relative to the buffered bytes.
     public func finish(exitCode: UInt32, runtimeMilliseconds: UInt64) {
         surfaceAccess.enqueueProcessExit(
             exitCode: exitCode,
-            runtimeMilliseconds: runtimeMilliseconds
+            runtimeMilliseconds: runtimeMilliseconds,
         )
         TerminalDebugLog.log(
             .lifecycle,
-            "process exit exitCode=\(exitCode) runtimeMs=\(runtimeMilliseconds)"
+            "process exit exitCode=\(exitCode) runtimeMs=\(runtimeMilliseconds)",
         )
     }
 
     // MARK: - C Callbacks
 
     static let receiveBufferCallback: ghostty_surface_receive_buffer_cb = { userdata, ptr, len in
-        guard let userdata, let ptr else { return }
+        let bufferPointer: UnsafePointer<UInt8>? = ptr
+        guard let userdata, let bufferPointer else { return }
         let session = Unmanaged<InMemoryTerminalSession>
             .fromOpaque(userdata)
             .takeUnretainedValue()
-        let data = Data(bytes: ptr, count: len)
+        let data = Data(bytes: bufferPointer, count: len)
         TerminalDebugLog.log(
             .input,
-            "host <- terminal \(TerminalDebugLog.describe(data))"
+            "host <- terminal \(TerminalDebugLog.describe(data))",
         )
         session.writeHandler(data)
     }
@@ -235,13 +325,13 @@ public final class InMemoryTerminalSession: @unchecked Sendable {
             .takeUnretainedValue()
         TerminalDebugLog.log(
             .metrics,
-            "receive resize cols=\(cols) rows=\(rows) pixels=\(widthPx)x\(heightPx)"
+            "receive resize cols=\(cols) rows=\(rows) pixels=\(widthPx)x\(heightPx)",
         )
         session.dispatchResize(InMemoryTerminalViewport(
             columns: cols,
             rows: rows,
             widthPixels: widthPx,
-            heightPixels: heightPx
+            heightPixels: heightPx,
         ))
     }
 
@@ -252,7 +342,7 @@ public final class InMemoryTerminalSession: @unchecked Sendable {
             resizeLock.unlock()
             TerminalDebugLog.log(
                 .metrics,
-                "resize unchanged cols=\(mergedResize.columns) rows=\(mergedResize.rows) pixels=\(mergedResize.widthPixels)x\(mergedResize.heightPixels) cell=\(mergedResize.cellWidthPixels)x\(mergedResize.cellHeightPixels)"
+                "resize unchanged cols=\(mergedResize.columns) rows=\(mergedResize.rows) pixels=\(mergedResize.widthPixels)x\(mergedResize.heightPixels) cell=\(mergedResize.cellWidthPixels)x\(mergedResize.cellHeightPixels)",
             )
             return
         }
@@ -270,7 +360,7 @@ public final class InMemoryTerminalSession: @unchecked Sendable {
             resizeLock.unlock()
             TerminalDebugLog.log(
                 .metrics,
-                "resize sub-cell skipped cols=\(mergedResize.columns) rows=\(mergedResize.rows) pixels=\(mergedResize.widthPixels)x\(mergedResize.heightPixels)"
+                "resize sub-cell skipped cols=\(mergedResize.columns) rows=\(mergedResize.rows) pixels=\(mergedResize.widthPixels)x\(mergedResize.heightPixels)",
             )
 
             return
@@ -280,7 +370,7 @@ public final class InMemoryTerminalSession: @unchecked Sendable {
 
         TerminalDebugLog.log(
             .metrics,
-            "resize dispatched cols=\(mergedResize.columns) rows=\(mergedResize.rows) pixels=\(mergedResize.widthPixels)x\(mergedResize.heightPixels) cell=\(mergedResize.cellWidthPixels)x\(mergedResize.cellHeightPixels)"
+            "resize dispatched cols=\(mergedResize.columns) rows=\(mergedResize.rows) pixels=\(mergedResize.widthPixels)x\(mergedResize.heightPixels) cell=\(mergedResize.cellWidthPixels)x\(mergedResize.cellHeightPixels)",
         )
         resizeHandler(mergedResize)
     }
@@ -294,7 +384,7 @@ public final class InMemoryTerminalSession: @unchecked Sendable {
             widthPixels: resize.widthPixels == 0 ? lastResize.widthPixels : resize.widthPixels,
             heightPixels: resize.heightPixels == 0 ? lastResize.heightPixels : resize.heightPixels,
             cellWidthPixels: resize.cellWidthPixels == 0 ? lastResize.cellWidthPixels : resize.cellWidthPixels,
-            cellHeightPixels: resize.cellHeightPixels == 0 ? lastResize.cellHeightPixels : resize.cellHeightPixels
+            cellHeightPixels: resize.cellHeightPixels == 0 ? lastResize.cellHeightPixels : resize.cellHeightPixels,
         )
     }
 
@@ -307,9 +397,16 @@ public final class InMemoryTerminalSession: @unchecked Sendable {
     /// (rather than on this call returning) can observe writeback for that history arrive
     /// late, after the flag already says replay is over.
     ///
+    /// Output received while no surface is attached is parsed only when the next surface
+    /// attaches, so this call cannot wait for it: it returns `false` when such output is
+    /// still waiting, and the writeback for it arrives after that attach. A host that
+    /// replays history before the view has attached its surface should treat `false` as
+    /// "replay not done yet".
+    ///
     /// Safe on the main thread: parsing fills ghostty's app mailbox, which only the main
     /// thread drains, so a main-thread caller ticks the app while it waits.
-    public func waitForPendingOutput() {
+    @discardableResult
+    public func waitForPendingOutput() -> Bool {
         surfaceAccess.waitForPendingOutput()
     }
 
@@ -320,7 +417,7 @@ public final class InMemoryTerminalSession: @unchecked Sendable {
             if duration >= slowSurfaceWriteThreshold {
                 TerminalDebugLog.log(
                     .output,
-                    "surface write slow bytes=\(data.count) duration=\(String(format: "%.3f", duration))s"
+                    "surface write slow bytes=\(data.count) duration=\(String(format: "%.3f", duration))s",
                 )
             }
         }
@@ -333,10 +430,19 @@ public final class InMemoryTerminalSession: @unchecked Sendable {
         }
     }
 
+    private static func replayToSurface(_ surface: ghostty_surface_t, _ data: Data) {
+        data.withUnsafeBytes { buffer in
+            guard let ptr = buffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return
+            }
+            ghostty_surface_write_buffer_replay(surface, ptr, UInt(buffer.count))
+        }
+    }
+
     private static func reportProcessExit(
         _ surface: ghostty_surface_t,
         _ exitCode: UInt32,
-        _ runtimeMilliseconds: UInt64
+        _ runtimeMilliseconds: UInt64,
     ) {
         ghostty_surface_process_exit(surface, exitCode, runtimeMilliseconds)
     }

@@ -44,20 +44,20 @@ MODULE_CACHE_DIR="${CLANG_MODULE_CACHE_ROOT:-$CACHE_ROOT/clang-module-cache}/$ZI
 # A patch that has to fetch a Zig package (0017) shares the build's cache.
 ZIG_GLOBAL_CACHE_DIR="$GLOBAL_CACHE_DIR" ./Script/apply-patches.sh "$SOURCE_DIR"
 
-# visionOS is a target some Zigs only half know: 0.15.2's std left the
-# `visionos` tag out of a few Darwin switches. When Patches/zig/ carries a
-# std patch for the Zig on PATH, build those targets against a patched copy
-# of the std (staged by prepare-zig-lib.sh) — the toolchain itself is left
+# iOS and visionOS are targets some Zigs only half support: 0.17.0's
+# `Io.Threaded` did not compile for them (0.17.1's does). When Patches/zig/ carries a std
+# patch for the Zig on PATH, build those targets against a patched copy of
+# the std (staged by prepare-zig-lib.sh) — the toolchain itself is left
 # untouched, and every other target still uses it. With no patch for this
-# Zig the stock std is used; a `@compileError("unimplemented")` there means
-# the patch needs porting (see Patches/zig/README.md).
-if [[ "$ZIG_TARGET" == *visionos* ]]; then
-    if [ -f "$ROOT_DIR/Patches/zig/$(zig version)-visionos-std.patch" ]; then
+# Zig the stock std is used; a compile error inside the std there means the
+# patch needs porting (see Patches/zig/README.md).
+if [[ "$ZIG_TARGET" == *-ios* || "$ZIG_TARGET" == *-visionos* ]]; then
+    if [ -f "$ROOT_DIR/Patches/zig/$(zig version)-ios-visionos-std.patch" ]; then
         ZIG_LIB_DIR=$(./Script/prepare-zig-lib.sh "$CACHE_ROOT")
         export ZIG_LIB_DIR
-        echo "[*] visionOS target: ZIG_LIB_DIR=$ZIG_LIB_DIR"
+        echo "[*] $ZIG_TARGET: ZIG_LIB_DIR=$ZIG_LIB_DIR"
     else
-        echo "[*] visionOS target: no std patch for Zig $(zig version), using the stock std"
+        echo "[*] $ZIG_TARGET: no std patch for Zig $(zig version), using the stock std"
     fi
 fi
 
@@ -115,6 +115,8 @@ mkdir -p \
     "$LOCAL_CACHE_DIR" \
     "$MODULE_CACHE_DIR"
 
+./Script/stage-source-notices.sh "$SOURCE_DIR" "$OUTPUT_DIR/include/Licenses"
+
 ZIG_BUILD_COMMAND=(
     zig build
     -Doptimize=${ZIG_OPTIMIZE:-ReleaseFast}
@@ -126,6 +128,7 @@ ZIG_BUILD_COMMAND=(
     -Dsentry=false
     -Dcustom-shaders=false
     -Dinspector=false
+    -Di18n=false
     -Dtarget="$ZIG_TARGET"
 )
 
@@ -200,6 +203,8 @@ module libghostty {
 EOF
 
 echo "[*] built archive: $OUTPUT_DIR/lib/libghostty.a"
+
+./Script/stage-source-notices.sh --verify-source "$SOURCE_DIR" "$OUTPUT_DIR/include/Licenses"
 
 # Record the inputs this cache was built from (success path only).
 printf "%s" "$CURRENT_STAMP" > "$STAMP_FILE"

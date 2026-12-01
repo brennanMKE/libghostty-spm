@@ -5,9 +5,9 @@
 //  Created by Lakr233 on 2026/3/16.
 //
 
+import DisplayLink
 import Foundation
 import GhosttyKit
-import MSDisplayLink
 
 /// Shared terminal state and logic used by both UIKit and AppKit views.
 ///
@@ -29,6 +29,9 @@ final class TerminalSurfaceCoordinator {
 
     var configuration: TerminalSurfaceOptions = .init() {
         didSet {
+            if configuration.scrollBehavior != oldValue.scrollBehavior {
+                applyScrollBehavior()
+            }
             guard !configuration.isEquivalent(to: oldValue) else { return }
             rebuildIfReady()
         }
@@ -42,10 +45,20 @@ final class TerminalSurfaceCoordinator {
     /// `.exec` would otherwise free a surface the old session still uses.
     private var surfaceSession: InMemoryTerminalSession?
     let bridge = TerminalCallbackBridge()
+    /// Brings a viewport that smooth scrolling left between rows back to a
+    /// row (Patches/ghostty/0022); the views hold it during their gestures.
+    lazy var scrollSettler = TerminalSmoothScrollSettler { [weak self] in self?.surface }
 
     // MARK: - Platform Hooks
 
     var isAttached: () -> Bool = { false }
+    /// Where frames come from. Platform views bind it to themselves, so the
+    /// link follows the display their window is on; `.main` serves a
+    /// coordinator with no view, as in tests.
+    var displayLinkContext: DisplayLinkContext = .main {
+        didSet { displayLink?.context = displayLinkContext }
+    }
+
     var scaleFactor: () -> Double = { 2.0 }
     var viewSize: () -> (width: Double, height: Double) = { (0, 0) }
     var platformSetup: ((inout ghostty_surface_config_s) -> Void)?
@@ -71,6 +84,11 @@ final class TerminalSurfaceCoordinator {
 
     private var lastMetrics: TerminalViewportMetrics?
 
+    /// The live surface's font size, which Ghostty cannot report; kept by
+    /// +FontSize. `nil` while there is no surface, so every build reports
+    /// its starting size, to whichever delegate is set by then.
+    var fontSize: TerminalFontSize?
+
     /// The view size, in points, the surface was last sized to. While a
     /// resize throttle window is open this trails the live bounds: the
     /// surface's IOSurface is still the old size, so a platform layer that
@@ -81,6 +99,10 @@ final class TerminalSurfaceCoordinator {
     /// shows background instead of a stretched frame. `nil` until the first
     /// sync and after teardown.
     private(set) var syncedViewSize: (width: Double, height: Double)?
+    /// The content scale the surface was last sized at. A platform view
+    /// falls back to it while its window has no screen, and a scale change
+    /// is never held back by the resize throttle.
+    private(set) var syncedScale: Double?
 
     private var isDisplayVisible = true
     /// The last visibility the SwiftUI host declared through
@@ -89,16 +111,42 @@ final class TerminalSurfaceCoordinator {
     /// between SwiftUI updates is not silently reverted by every refresh
     /// re-stamping the declarative default.
     var hostDeclaredDisplayVisible: Bool?
+    /// Whether the platform reports the hosting window as on screen
+    /// (AppKit: not minimized, hidden, or fully covered). Kept apart from
+    /// `isDisplayVisible` so occlusion never overwrites what the host
+    /// declared; the two are ANDed.
+    private var isWindowVisible = true
     private var isApplicationActive = true
     private var pendingImmediateTick = true
-    private var lastTickTimestamp: TimeInterval = 0
+    /// The tick owed draws on the main thread whatever the wakeup policy:
+    /// it was asked for from the host's side (size, metrics, visibility,
+    /// selection, focus, the first frame), which the renderer thread does
+    /// not know about.
+    private var pendingDraw = true
 
-    /// Held only while frames are owed. The engine's wakeups arrive at PTY
-    /// speed, not display speed; rendering straight from them draws far more
-    /// often than the screen can show and starves input handling under heavy
-    /// output. The link paces draws to vsync instead, and is released after
-    /// a stretch of idle frames so a quiet terminal costs no per-frame
-    /// wakeups at all. All instances share one platform link.
+    /// Whether a tick only an engine wakeup asked for leaves out the
+    /// `refresh()` and the synchronous `draw()`; it still ticks the app,
+    /// and the renderer thread draws what changed in the engine on its
+    /// own. UIKit's view says yes while its system scroll moves. Each row
+    /// a scroll crosses posts a wakeup. The next tick's draw waited for
+    /// the frame the renderer thread was drawing, about a whole frame at
+    /// 120 Hz, so the main thread missed one at every row; a frame the
+    /// main thread drew could also land before an older one the renderer
+    /// thread had queued, and the picture stepped back; and the refresh
+    /// made the renderer draw the position the scroll had just queued a
+    /// second time. The tick left out is owed (`owesWakeupFrame`) and
+    /// runs once the scroll rests.
+    var wakeupSkipsDraw: () -> Bool = { false }
+    private var owesWakeupFrame = false
+
+    /// Running only while frames are owed. The engine's wakeups arrive at
+    /// PTY speed, not display speed; rendering straight from them draws far
+    /// more often than the screen can show and starves input handling under
+    /// heavy output. The link paces draws to vsync instead, and is paused
+    /// after a stretch of idle frames so a quiet terminal costs no per-frame
+    /// wakeups at all. Created once and paused rather than dropped, because
+    /// a link bound to a view adds a hidden subview to it. Links on one
+    /// display share one platform link.
     ///
     /// The range floors at 60: letting the system drop to 30 while output
     /// streams read as flicker on a scrolling screen. ProMotion displays may
@@ -106,7 +154,9 @@ final class TerminalSurfaceCoordinator {
     private var displayLink: DisplayLink?
     private var idleFrameCount = 0
     private static let displayLinkFrameRateRange = DisplayLinkFrameRateRange(
-        minimum: 60, maximum: 120, preferred: 120
+        minimum: 60,
+        maximum: 120,
+        preferred: 120,
     )
     private static let idleFramesBeforeRelease = 30
 
@@ -120,14 +170,31 @@ final class TerminalSurfaceCoordinator {
         bridge.onMouseShape = { [weak self] shape in
             self?.onMouseShape?(shape)
         }
+        bridge.onConfigChange = { [weak self] in
+            self?.reloadFontSizeConfiguration()
+        }
     }
 
     func requestImmediateTick() {
+        pendingDraw = true
+        requestWakeupTick()
+    }
+
+    /// A tick for the engine's wakeup: it refreshes and draws unless
+    /// `wakeupSkipsDraw`.
+    func requestWakeupTick() {
         pendingImmediateTick = true
         ensureDisplayLink()
     }
 
-    func startDisplayLink() {
+    /// The system scroll moved: keeps the display link running, at its
+    /// 120 Hz, until `idleFramesBeforeRelease` frames after the last call.
+    /// The link draws nothing by itself. It holds the display at one
+    /// rate: left alone, UIKit's deceleration steps down through 80 Hz
+    /// (frames 8 and 17 ms apart in turn) and 40 Hz on its way to rest,
+    /// and a picture that is a fixed number of frames behind the scroll
+    /// view then moves too little in one frame and too much in the next.
+    func holdDisplayLinkForScroll() {
         ensureDisplayLink()
     }
 
@@ -159,7 +226,7 @@ final class TerminalSurfaceCoordinator {
             let size = viewSize()
             TerminalDebugLog.log(
                 .lifecycle,
-                "surface kept: view size temporarily invalid \(String(format: "%.2f", size.width))x\(String(format: "%.2f", size.height))"
+                "surface kept: view size temporarily invalid \(String(format: "%.2f", size.width))x\(String(format: "%.2f", size.height))",
             )
 
             return
@@ -179,7 +246,7 @@ final class TerminalSurfaceCoordinator {
             let size = viewSize()
             TerminalDebugLog.log(
                 .lifecycle,
-                "surface rebuild skipped: invalid view size=\(String(format: "%.2f", size.width))x\(String(format: "%.2f", size.height))"
+                "surface rebuild skipped: invalid view size=\(String(format: "%.2f", size.width))x\(String(format: "%.2f", size.height))",
             )
             return
         }
@@ -187,7 +254,7 @@ final class TerminalSurfaceCoordinator {
         let scale = scaleFactor()
         TerminalDebugLog.log(
             .lifecycle,
-            "surface rebuild scale=\(String(format: "%.2f", scale)) \(configuration.debugSummary)"
+            "surface rebuild scale=\(String(format: "%.2f", scale)) \(configuration.debugSummary)",
         )
         let rawSurface = controller.createSurface(
             bridge: bridge,
@@ -195,7 +262,7 @@ final class TerminalSurfaceCoordinator {
             platformSetup: { [self] config in
                 platformSetup?(&config)
                 config.scale_factor = scale
-            }
+            },
         )
         guard let rawSurface else {
             TerminalDebugLog.log(.lifecycle, "surface rebuild failed")
@@ -220,39 +287,76 @@ final class TerminalSurfaceCoordinator {
                 return isApplicationActive && isAttached()
             },
             onWakeup: { [weak self] in
-                self?.requestImmediateTick()
-            }
+                self?.requestWakeupTick()
+            },
         )
         TerminalDebugLog.log(.lifecycle, "surface rebuild succeeded")
+        startFontSizeTracking(on: newSurface, controller: controller)
+        // The views settle every precision scroll on a row, or offset what
+        // they hit-test, so the surfaces they build may move by the pixel;
+        // nothing else turns it on.
+        applyScrollBehavior()
+        newSurface.onPrecisionScroll = { [weak self] y in
+            self?.scrollSettler.didScroll(up: y)
+        }
         (delegate as? any TerminalSurfaceLifecycleDelegate)?
             .terminalDidAttachSurface(newSurface)
         synchronizeMetrics()
         requestImmediateTick()
     }
 
+    // MARK: - Scroll behavior
+
+    /// The engine clears the fraction when smooth scrolling goes off, and a
+    /// viewport left between rows is brought to one when settling comes on.
+    private func applyScrollBehavior() {
+        let behavior = configuration.scrollBehavior
+        surface?.setSmoothScrolling(behavior != .rowAtATime)
+        scrollSettler.settlesAutomatically = behavior == .settlesOnRow
+        if behavior == .settlesOnRow, !scrollSettler.isHeld {
+            scrollSettler.release(followingTravel: false)
+        }
+    }
+
+    /// What a view adds to a position before it goes to the engine, in
+    /// pixels: the engine counts rows from the viewport's first, and a
+    /// viewport resting between rows is drawn that much higher.
+    var pointerRowOffsetPixels: Double {
+        guard configuration.scrollBehavior == .restsAnywhere,
+              let position = surface?.smoothScrollPosition(), position.isAvailable else { return 0 }
+        return position.fraction
+    }
+
+    /// Before a pointer press. A viewport that settles is brought to a row;
+    /// one that rests anywhere stays, its positions carrying the offset.
+    func settleScrollForPointer() {
+        guard configuration.scrollBehavior != .restsAnywhere else { return }
+        scrollSettler.settleNow()
+    }
+
     // MARK: - Metrics
 
-    // Ghostty's IO thread coalesces resize messages with a hardcoded 25ms
-    // trailing-only window (Thread.zig). For an alt-screen TUI that fully
-    // repaints on every winsize (Claude Code), a live divider drag posts new
-    // sizes faster than that window resolves — the grid reflow runs
-    // permanently behind the layer bounds and the renderer composites the
-    // stale grid into the new frame: the mid-drag collapse. Bounding the
-    // stream (leading edge for responsiveness, trailing edge so the final
-    // size always lands) hands the engine a signal it can settle on.
-    //
-    // The right window is CONTENT-dependent, so it is a per-surface value
-    // the host sets (`TerminalSurfaceOptions.resizeThrottleMilliseconds`, or
-    // the platform setter for a live change): a primary-screen transcript
-    // that never re-emits its scrollback (codex-style) renders best fully
-    // unthrottled — large throttled jumps read as blinking — while the
-    // alt-screen full-repaint agents need ~96ms. 0 disables. The env var
-    // GHOSTTY_SURFACE_RESIZE_THROTTLE_MS, when set, overrides every surface
-    // for whole-process A/B runs.
+    /// Ghostty's IO thread coalesces resize messages with a hardcoded 25ms
+    /// trailing-only window (Thread.zig). For an alt-screen TUI that fully
+    /// repaints on every winsize (Claude Code), a live divider drag posts new
+    /// sizes faster than that window resolves — the grid reflow runs
+    /// permanently behind the layer bounds and the renderer composites the
+    /// stale grid into the new frame: the mid-drag collapse. Bounding the
+    /// stream (leading edge for responsiveness, trailing edge so the final
+    /// size always lands) hands the engine a signal it can settle on.
+    ///
+    /// The right window is CONTENT-dependent, so it is a per-surface value
+    /// the host sets (`TerminalSurfaceOptions.resizeThrottleMilliseconds`, or
+    /// the platform setter for a live change): a primary-screen transcript
+    /// that never re-emits its scrollback (codex-style) renders best fully
+    /// unthrottled — large throttled jumps read as blinking — while the
+    /// alt-screen full-repaint agents need ~96ms. 0 disables. The env var
+    /// GHOSTTY_SURFACE_RESIZE_THROTTLE_MS, when set, overrides every surface
+    /// for whole-process A/B runs.
     private static let resizeThrottleOverride: TimeInterval? = {
         guard
             let raw = ProcessInfo.processInfo
-                .environment["GHOSTTY_SURFACE_RESIZE_THROTTLE_MS"],
+            .environment["GHOSTTY_SURFACE_RESIZE_THROTTLE_MS"],
             let ms = Double(raw), ms >= 0
         else { return nil }
         return ms / 1000
@@ -264,8 +368,12 @@ final class TerminalSurfaceCoordinator {
     var resizeThrottleInterval: TimeInterval?
 
     private var effectiveResizeThrottle: TimeInterval {
-        if let override = Self.resizeThrottleOverride { return override }
-        if let interval = resizeThrottleInterval { return interval }
+        if let override = Self.resizeThrottleOverride {
+            return override
+        }
+        if let interval = resizeThrottleInterval {
+            return interval
+        }
         return max(0, configuration.resizeThrottleMilliseconds) / 1000
     }
 
@@ -294,6 +402,14 @@ final class TerminalSurfaceCoordinator {
             return
         }
 
+        // A scale change (the window crossed displays, or a display came
+        // back) cannot wait out the window: until it lands every frame
+        // renders at the old scale. The armed timer stays as it is.
+        if resizeThrottleArmed, scaleFactor() != syncedScale {
+            performMetricsSync()
+            return
+        }
+
         guard !resizeThrottleArmed else {
             // Newest wins: the trailing fire re-reads the live view size,
             // so nothing needs to be captured here.
@@ -313,7 +429,7 @@ final class TerminalSurfaceCoordinator {
         resizeThrottleArmed = true
         let generation = resizeThrottleGeneration
         DispatchQueue.main.asyncAfter(
-            deadline: .now() + effectiveResizeThrottle
+            deadline: .now() + effectiveResizeThrottle,
         ) { [weak self] in
             guard let self else { return }
             // A teardown bumped the generation: this timer belongs to a
@@ -342,7 +458,7 @@ final class TerminalSurfaceCoordinator {
         guard size.width > 0, size.height > 0 else {
             TerminalDebugLog.log(
                 .metrics,
-                "synchronizeMetrics skipped: invalid view size=\(String(format: "%.2f", size.width))x\(String(format: "%.2f", size.height))"
+                "synchronizeMetrics skipped: invalid view size=\(String(format: "%.2f", size.width))x\(String(format: "%.2f", size.height))",
             )
             return false
         }
@@ -352,19 +468,20 @@ final class TerminalSurfaceCoordinator {
         guard pixelWidth > 0, pixelHeight > 0 else {
             TerminalDebugLog.log(
                 .metrics,
-                "synchronizeMetrics skipped: invalid pixel size=\(pixelWidth)x\(pixelHeight)"
+                "synchronizeMetrics skipped: invalid pixel size=\(pixelWidth)x\(pixelHeight)",
             )
             return false
         }
 
         TerminalDebugLog.log(
             .metrics,
-            "sync view=\(String(format: "%.2f", size.width))x\(String(format: "%.2f", size.height)) scale=\(String(format: "%.2f", scale)) pixels=\(pixelWidth)x\(pixelHeight)"
+            "sync view=\(String(format: "%.2f", size.width))x\(String(format: "%.2f", size.height)) scale=\(String(format: "%.2f", scale)) pixels=\(pixelWidth)x\(pixelHeight)",
         )
 
         surface.setContentScale(x: scale, y: scale)
         surface.setSize(width: pixelWidth, height: pixelHeight)
         syncedViewSize = size
+        syncedScale = scale
 
         guard let surfaceSize = surface.size(),
               surfaceSize.columns > 0, surfaceSize.rows > 0
@@ -378,7 +495,7 @@ final class TerminalSurfaceCoordinator {
         guard metrics != lastMetrics else {
             TerminalDebugLog.log(
                 .metrics,
-                "sync unchanged \(metrics.debugSummary)"
+                "sync unchanged \(metrics.debugSummary)",
             )
             onMetricsUpdate?()
             return true
@@ -408,7 +525,7 @@ final class TerminalSurfaceCoordinator {
         } else if let delegate = delegate as? any TerminalSurfaceResizeDelegate {
             delegate.terminalDidResize(
                 columns: Int(surfaceSize.columns),
-                rows: Int(surfaceSize.rows)
+                rows: Int(surfaceSize.rows),
             )
         }
         onMetricsUpdate?()
@@ -433,6 +550,19 @@ final class TerminalSurfaceCoordinator {
         }
 
         isDisplayVisible = visible
+        surface?.setOcclusion(effectiveSurfaceVisible)
+
+        if canRenderFrame {
+            requestImmediateTick()
+        } else {
+            stopDisplayLink()
+        }
+    }
+
+    func setWindowVisible(_ visible: Bool) {
+        guard isWindowVisible != visible else { return }
+
+        isWindowVisible = visible
         surface?.setOcclusion(effectiveSurfaceVisible)
 
         if canRenderFrame {
@@ -470,12 +600,16 @@ final class TerminalSurfaceCoordinator {
 
     // MARK: - Frame Rendering
 
-    func tick(context: DisplayLinkCallbackContext) {
+    func tick() {
         guard canRenderFrame else {
             releaseDisplayLink()
             return
         }
-        guard shouldRenderFrame(at: context.timestamp) else {
+        if !pendingImmediateTick, owesWakeupFrame, !wakeupSkipsDraw() {
+            // The scroll rests: the wakeup frame left out while it moved.
+            pendingImmediateTick = true
+        }
+        guard pendingImmediateTick else {
             idleFrameCount += 1
             if idleFrameCount >= Self.idleFramesBeforeRelease {
                 releaseDisplayLink()
@@ -484,12 +618,21 @@ final class TerminalSurfaceCoordinator {
         }
         idleFrameCount = 0
         pendingImmediateTick = false
-        lastTickTimestamp = context.timestamp
         TerminalDebugLog.log(.render, "tick")
         controller?.tick()
-        surface?.refresh()
-        surface?.draw()
+        if tickDraws {
+            pendingDraw = false
+            owesWakeupFrame = false
+            surface?.refresh()
+            surface?.draw()
+        } else {
+            owesWakeupFrame = true
+        }
         onPostRender?()
+    }
+
+    private var tickDraws: Bool {
+        pendingDraw || !wakeupSkipsDraw()
     }
 
     // MARK: - Focus
@@ -503,17 +646,45 @@ final class TerminalSurfaceCoordinator {
     }
 
     #if DEBUG
-        // Test access to the host-managed resize state. Read-only apart from
-        // `pendingRebuild`, which tests set to drive the redemption path
-        // without needing a real ghostty surface.
+        /// Test access to the host-managed resize state. Read-only apart from
+        /// `pendingRebuild`, which tests set to drive the redemption path
+        /// without needing a real ghostty surface.
         var testHooks_pendingRebuild: Bool {
             get { pendingRebuild }
             set { pendingRebuild = newValue }
         }
 
-        var testHooks_throttleArmed: Bool { resizeThrottleArmed }
-        var testHooks_throttleTrailing: Bool { resizeThrottleTrailing }
-        var testHooks_throttleGeneration: Int { resizeThrottleGeneration }
+        var testHooks_throttleArmed: Bool {
+            resizeThrottleArmed
+        }
+
+        var testHooks_throttleTrailing: Bool {
+            resizeThrottleTrailing
+        }
+
+        var testHooks_throttleGeneration: Int {
+            resizeThrottleGeneration
+        }
+
+        var testHooks_isWindowVisible: Bool {
+            isWindowVisible
+        }
+
+        var testHooks_canRenderFrame: Bool {
+            canRenderFrame
+        }
+
+        var testHooks_tickDraws: Bool {
+            tickDraws
+        }
+
+        var testHooks_owesWakeupFrame: Bool {
+            owesWakeupFrame
+        }
+
+        var testHooks_displayLinkIsRunning: Bool {
+            displayLink.map { !$0.isPaused } ?? false
+        }
     #endif
 
     // MARK: - Cleanup
@@ -537,7 +708,14 @@ final class TerminalSurfaceCoordinator {
     private func tearDownSurface(removingBridgeFrom controller: TerminalController?) {
         TerminalDebugLog.log(.lifecycle, "tear down surface")
         releaseDisplayLink()
-        surfaceSession?.clearSurface(ifMatches: surface?.rawValue)
+        // Held to the end: ghostty's IO thread calls the session as
+        // unretained receive userdata until `surface.free()` joins it, and
+        // after a backend swap deferred by the zero-size guard this may be
+        // the session's last strong reference. `setFocus(false)` below can
+        // still queue a focus report for that thread to write.
+        let session = surfaceSession
+        defer { withExtendedLifetime(session) {} }
+        session?.clearSurface(ifMatches: surface?.rawValue)
         surfaceSession = nil
         controller?.removeWakeupObserver(ObjectIdentifier(self))
         // Must run before rawSurface is cleared: a clipboard-read
@@ -549,12 +727,16 @@ final class TerminalSurfaceCoordinator {
         // dismisses.
         bridge.denyAllPendingClipboardRequests()
         bridge.rawSurface = nil
+        bridge.scrollbar = nil
         let hadSurface = surface != nil
+        scrollSettler.cancel()
         surface?.setFocus(false)
         surface?.free()
         surface = nil
+        fontSize = nil
         lastMetrics = nil
         syncedViewSize = nil
+        syncedScale = nil
         // Retire any armed timer with the surface it was armed for, and
         // clear the gate so the replacement surface sizes immediately
         // instead of being suppressed by the old surface's armed flag.
@@ -562,9 +744,16 @@ final class TerminalSurfaceCoordinator {
         resizeThrottleArmed = false
         resizeThrottleTrailing = false
         pendingImmediateTick = true
-        lastTickTimestamp = 0
+        pendingDraw = true
         controller?.remove(bridge)
         if hadSurface {
+            // A message the IO thread queued for this surface names it by
+            // address, and the app checks that address only by membership.
+            // The allocator gives it straight to the next surface on this
+            // app, so an exit still queued would land there: the live child
+            // reads as exited and the next key closes the surface. Draining
+            // while the address is unknown drops those messages.
+            controller?.tick()
             (delegate as? any TerminalSurfaceLifecycleDelegate)?
                 .terminalDidDetachSurface()
         }
@@ -573,18 +762,11 @@ final class TerminalSurfaceCoordinator {
     private func handleCellSizeChange(width: UInt32, height: UInt32) {
         TerminalDebugLog.log(
             .metrics,
-            "cell size changed width=\(width) height=\(height)"
+            "cell size changed width=\(width) height=\(height)",
         )
         synchronizeMetrics()
         requestImmediateTick()
         onCellSizeDidChange?()
-    }
-
-    private func shouldRenderFrame(at _: TimeInterval) -> Bool {
-        guard canRenderFrame else {
-            return false
-        }
-        return pendingImmediateTick || lastTickTimestamp == 0
     }
 
     private func ensureDisplayLink() {
@@ -593,26 +775,29 @@ final class TerminalSurfaceCoordinator {
             return
         }
         idleFrameCount = 0
-        guard displayLink == nil else { return }
-        let link = DisplayLink(preferredFrameRateRange: Self.displayLinkFrameRateRange)
-        link.delegatingObject(self)
-        displayLink = link
+        if let displayLink {
+            guard displayLink.isPaused else { return }
+            displayLink.isPaused = false
+        } else {
+            let link = DisplayLink(
+                context: displayLinkContext,
+                preferredFrameRateRange: Self.displayLinkFrameRateRange,
+            )
+            link.delegate = self
+            displayLink = link
+        }
         TerminalDebugLog.log(.lifecycle, "display link acquired")
     }
 
     private func releaseDisplayLink() {
-        guard displayLink != nil else { return }
-        displayLink = nil
+        guard let displayLink, !displayLink.isPaused else { return }
+        displayLink.isPaused = true
         idleFrameCount = 0
         TerminalDebugLog.log(.lifecycle, "display link released")
     }
 
-    private static func monotonicTimestamp() -> TimeInterval {
-        ProcessInfo.processInfo.systemUptime
-    }
-
     private var effectiveSurfaceVisible: Bool {
-        isDisplayVisible && isApplicationActive
+        isDisplayVisible && isWindowVisible && isApplicationActive
     }
 
     private var canRenderFrame: Bool {
@@ -631,24 +816,14 @@ final class TerminalSurfaceCoordinator {
         }
 
         pendingImmediateTick = true
-        let timestamp = Self.monotonicTimestamp()
-        tick(
-            context: .init(
-                duration: 0,
-                timestamp: timestamp,
-                targetTimestamp: timestamp
-            )
-        )
+        pendingDraw = true
+        tick()
         ensureDisplayLink()
     }
 }
 
 extension TerminalSurfaceCoordinator: DisplayLinkDelegate {
-    // The shared CADisplayLink dispatches synchronously on the main run
-    // loop; the protocol just cannot say so.
-    nonisolated func synchronization(context: DisplayLinkCallbackContext) {
-        MainActor.assumeIsolated {
-            tick(context: context)
-        }
+    func displayLink(_: DisplayLink, didUpdate _: DisplayLinkFrame) {
+        tick()
     }
 }

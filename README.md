@@ -11,6 +11,9 @@ Swift Package wrapping [Ghostty](https://ghostty.org)'s terminal emulator librar
 - Mac Catalyst 15+
 - visionOS 1+
 
+Requires Swift 6.2 (Xcode 26 or later). The package builds in the Swift 6
+language mode.
+
 ## Products
 
 | Library           | Description                                                                     |
@@ -110,10 +113,11 @@ terminal.paste(text: "ls -la")                   // A paste, not keystrokes.
 mirrors every libghostty key, the press is encoded the way the program's key
 mode expects, and a release follows. `paste(text:)` is the text path: a
 program that enabled bracketed paste receives it framed as a paste, so a `\r`
-in it is a pasted character, not Enter. `TerminalViewState.send(_:)` and
-`AppTerminalView.sendText(_:)` are deprecated names of `paste(text:)` for that
-reason — they never sent keystrokes. On `TerminalSurface` the text path keeps
-its primitive name, `sendText(_:)`.
+in it is a pasted character, not Enter. `paste(text:)` is the only name the
+text path answers to on all three: 2.0.0 removed `TerminalViewState.send(_:)`,
+`AppTerminalView.sendText(_:)` and the `TerminalSurface.sendText(_:)`
+primitive, because none of them ever sent keystrokes and the names said
+otherwise.
 
 ### Prompt and Scrollback Navigation
 
@@ -152,7 +156,9 @@ or a paste that paste protection flagged — through
 `TerminalViewState.onClipboardConfirmationRequest` (a delegate adopts
 `TerminalSurfaceClipboardConfirmationDelegate`); the host presents the request
 and answers `respond(allow:)`. While the hook is `nil`, a program's read or
-write is denied silently and a paste the user started is allowed.
+write is denied silently and a paste the user started is allowed. A drop goes
+through paste protection too, and `pasteWithProtection(text:)` gives a host's
+own untrusted text the same check; `paste(text:)` sends without asking.
 
 Dropping onto the terminal works the same way on iOS and Mac Catalyst: files
 and images are copied into the staging directory and their escaped paths are
@@ -176,6 +182,74 @@ func applicationWillTerminate(_: UIApplication) {
 }
 ```
 
+### Opening Links
+
+A cmd-click on a link reaches the host through
+`TerminalViewState.onOpenURL` (a delegate adopts
+`TerminalSurfaceOpenURLHandlingDelegate`). Return `true` when the host opened
+the link, `false` to leave it to Ghostty's own opener. On macOS that opener
+refuses every link found in the terminal — a URL detected in the text
+(`kind == .unknown`) as much as an OSC 8 hyperlink (`.osc8`), the kind that
+programs such as Claude Code print — and opens only the files Ghostty writes
+itself (`.text`, `.html`); on iOS it opens nothing. So a host that wants links
+to open sets the hook and applies its own policy to them. A `.unknown` link is
+whatever the text matched, and may be a file path rather than a URL:
+
+```swift
+state.onOpenURL = { url, _ in
+    guard let url = URL(string: url),
+          ["http", "https", "mailto"].contains(url.scheme?.lowercased())
+    else { return false }
+    NSWorkspace.shared.open(url)
+    return true
+}
+```
+
+On iOS a tap on an http or https link opens it without toggling the
+keyboard; a tap elsewhere, a file path included, clicks and toggles the
+keyboard as usual. Any link opens through the touch menu's Open Link, or
+with a tap while ⌘ is armed on the keyboard bar or held on a hardware
+keyboard. A tap finds a link's URL through Ghostty's link preview, so with
+`link-previews = false` only the menu and ⌘ open links, and with
+`link-previews = osc8` a tap opens only OSC 8 hyperlinks.
+
+`TerminalViewState.onHoverLink` hears the link before the click: the URL of
+the highlighted link under the pointer (Cmd held, by default), an OSC 8
+hyperlink's URI whatever text it shows, and `nil` as the pointer leaves it.
+It is called before the `sendMousePos` that found the link returns, so a host
+that moves the pointer itself can ask which link is under a point. Ghostty
+calls it while it works on the surface: use the URL it hands over, and wait
+for the next main-queue turn before reading the surface back.
+
+### Searching Scrollback
+
+Ghostty's own search covers the screen and the scrollback. Drive it with
+binding actions — `search:<needle>` (an empty needle stops it),
+`navigate_search:next` and `:previous`, `end_search` — and hear what it finds
+through `TerminalViewState.onSearch` (a delegate adopts
+`TerminalSurfaceSearchDelegate`). Matching is a substring that ignores ASCII
+case. Ghostty's own bindings for `start_search`, `search_selection` and
+`end_search` arrive as `.started` and `.ended`, for the host to show or put
+away its find bar.
+
+```swift
+state.onSearch = { event in
+    switch event {
+    case let .started(needle): findBar.show(needle)
+    case .ended: findBar.hide()
+    case let .total(count): findBar.total = count
+    case let .selected(index): findBar.selected = index
+    }
+}
+_ = state.performBindingAction("search:\(query)")
+_ = state.performBindingAction("navigate_search:next")
+```
+
+Counts and selections come from Ghostty's search thread, on a later
+main-queue turn, one call per report. For a moment after a new `search:` they
+can still belong to the previous needle; the new search reports
+`.selected(nil)` before it counts again.
+
 ### Surface Snapshots and Host View Subclasses
 
 `TerminalView.snapshotImage()` renders the surface's current on-screen
@@ -196,6 +270,27 @@ give a view (`hitTest`, `canBecomeFirstResponder`) plus
 click has been sent — override it to keep a tap from raising or dismissing
 the software keyboard.
 
+On iOS, inline touch selection is on by default (`usesInlineTextSelection`;
+Mac Catalyst uses pointer selection instead). A single tap first clears an active selection
+or dismisses an open edit menu. On an http or https link it opens the link.
+Otherwise it sends the terminal click and toggles the software keyboard,
+including in mouse-reporting applications.
+Double/triple taps select a word/row. A long press selects the word under
+the finger, a drag before the lift extends the selection and the lift opens
+the edit menu; over blank cells a long press opens the edit menu alone.
+Those gestures do not also toggle the keyboard. Pinch zoom stays available.
+Hosts should not add a second tap-to-focus handler around the terminal view.
+Set `usesInlineTextSelection = false` to turn touch selection off; a tap then
+only opens a link, or clicks and toggles the keyboard. The long-press
+viewport-snapshot sheet (`TerminalTextSelectionRequest`,
+`TerminalSurfaceTextSelectionRequestDelegate`,
+`TerminalViewState.onTextSelectionRequest`) has been removed.
+
+On a Mac with a touch display (macOS 27, or a Sidecar iPad), one finger
+scrolls with a glide after the lift and two fingers pinch the font size, in
+both the AppKit view and the Mac Catalyst one. The mouse
+and the trackpad behave as before, and a trackpad pinch is left to the host.
+
 ## Notes
 
 - `TerminalViewState` is the SwiftUI state container.
@@ -209,7 +304,7 @@ the software keyboard.
 The package downloads a pre-built XCFramework. To rebuild libghostty from the Ghostty source:
 
 ```bash
-# Requires: zig (CI builds with 0.16.0 — the pinned upstream's minimum_zig_version)
+# Requires: zig (CI builds with 0.17.1 — the pinned upstream's minimum_zig_version)
 ./build.sh
 ./build.sh --platforms macos,ios --source /path/to/ghostty --skip-tests
 ```
@@ -225,24 +320,27 @@ against the result unless `--skip-tests` is given. `Package.local.swift`
 points the binary target at that local `BinaryTarget/` build; `--download-url`
 regenerates `Package.swift` from `Package.swift.template` for an uploaded zip.
 
-The `visionos` group builds against a patched copy of the Zig standard
-library only when `Patches/zig/` holds a patch for the Zig on PATH (staged
+The `ios` and `visionos` groups build against a patched copy of the Zig
+standard library when `Patches/zig/` holds a patch for the Zig on PATH (staged
 under `build/cache` by `Script/prepare-zig-lib.sh`; the toolchain itself is
-never modified). Zig 0.16.0 needs none. Xcode 27 needs the Metal toolchain
-component installed (`xcodebuild -downloadComponent MetalToolchain`); the
-`Script/support/xcode27-sdk-overlay.sh` SDK overlay was for Zig 0.15.2,
-which could not link its build runner against that SDK, and 0.16 does not
-need it.
+never modified). Zig 0.17.1 needs none; 0.17.0 did. Xcode 27 needs the Metal toolchain
+component installed (`xcodebuild -downloadComponent MetalToolchain`). An SDK
+overlay script lived under `Script/support/` for Zig 0.15.2, which could not
+link its build runner against that SDK; 0.16 does it unaided, so the script
+was removed.
 
 ## Versions
 
 Pin `1.5.2` or later (`from: "1.5.2"`). The `1.4.0` … `1.4.13` and `1.5.0`
 tags and releases were withdrawn and no longer exist; `1.5.1` is the
 oldest live tag on this track and the first with visionOS slices. Versions
-after `1.5.2` are `<major.minor>.<UTC YYYYMMDD>` (`1.5.20260903`): a
+since `2.2.2026100302` are `<major.minor>.<UTC YYYYMMDD><NN>`
+(`2.2.2026100401`), where `NN` counts that day's releases from `01`;
+from `1.5.2` through `2.2.20261003` the patch was the bare date
+(`1.5.20260903`). In both, a
 release lands every week with Ghostty pinned to upstream main's head of
 that Monday (`Ghostty.ref`, a commit rather than a release, because
-upstream tags rarely and main carries the fixes we need), the date is the
+upstream tags rarely and main carries the fixes we need), the date leads the
 patch number so a `from:` pin takes each one, and major.minor moves only
 for a breaking change to this package's API. Package tags are cut by the
 "Release Package" workflow only; `Script/audit-releases.sh` checks every
@@ -283,12 +381,36 @@ The bundled `libghostty` is a trimmed build optimized for sandboxed, embedded us
 | libc++ availability              | No               | **Added**        | Zig's libc++ headers built with Apple availability annotations; `__libcpp_verbose_abort` shipped in the archive so apps launch below iOS 16.3 / macOS 13.3. |
 | Scroll remainder fix             | No               | **Added**        | Wheel scrolling keeps its sub-row remainder instead of zeroing it.                                                                                   |
 | History replay                   | No               | **Added**        | `ghostty_surface_write_buffer_replay` feeds reconstructed history through the parser with terminal protocol responses suppressed.                     |
+| Pixel smooth scrolling           | No               | **Added**        | Opt-in per surface: a precision scroll moves the picture by the pixel instead of a row at a time; the views settle on a whole row when it stops.      |
 
 ## License
 
 MIT License. See [LICENSE](LICENSE) for details.
 
 The bundled `libghostty` binary is built from [Ghostty](https://ghostty.org), MIT License, Copyright (c) 2024 Mitchell Hashimoto, Ghostty contributors.
+
+XCFramework builds made with these scripts carry notices in each slice's
+`Headers/Licenses/`: Ghostty's license and root notice files in `ghostty/`,
+this package's MIT license in `libghostty-spm/`, and a `manifest.json` that
+names each one's origin, commit, tree and file hashes. Assets published
+before that are left as they are.
+
+- `ghostty/source.patch` is the difference between the pinned commit and the
+  Ghostty checkout that was compiled: the `Patches/ghostty` stack as applied,
+  with added files, minus anything Ghostty's own `.gitignore` covers. That
+  leaves out the edits `0017` makes to the Zig packages under `zig-pkg/`, and
+  the std patch in `Patches/zig` is applied to a copy of Zig's library, not
+  to Ghostty; both are in this repository at the commit the manifest names.
+- This package is named by its commit alone. Nothing from its checkout is
+  copied in.
+- The notices cover Ghostty and this package. The libraries and fonts Ghostty
+  itself bundles (`src/build/SharedDeps.zig` at the pinned commit) are not
+  covered; see their own licenses.
+- A build fails if the Ghostty checkout changes while it compiles, and
+  assembly refuses slices whose notices differ. A build on GitHub Actions
+  also requires a public GitHub origin and a commit for both; a local build
+  from a mirror or an extracted tarball records `null` for what it cannot
+  name.
 
 `Sources/GhosttyTerminal/Resources/terminfo/` is the `xterm-ghostty` terminfo entry compiled from Ghostty's `src/terminfo/ghostty.zig` (same MIT License and copyright).
 

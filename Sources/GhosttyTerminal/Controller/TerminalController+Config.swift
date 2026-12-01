@@ -7,6 +7,17 @@ import Foundation
 import GhosttyKit
 
 extension TerminalController {
+    /// Generated config files belong to the host app. Hosts may remove this
+    /// directory before creating any controllers and when terminating, so a
+    /// forced exit does not leave files behind indefinitely. Never clear it
+    /// while controllers are in use. User-supplied config files live elsewhere.
+    public static var managedConfigDirectory: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent(
+            Bundle.main.bundleIdentifier ?? ProcessInfo.processInfo.processName,
+            isDirectory: true,
+        )
+    }
+
     @discardableResult
     public func updateConfigSource(_ source: ConfigSource) -> Bool {
         // No same-source short-circuit: a host re-giving `.file(path)` is
@@ -30,7 +41,7 @@ extension TerminalController {
     func applyResolvedConfig(
         _ resolved: (source: ConfigSource, contents: String),
         willChange: (() -> Void)?,
-        applyState: () -> Void = {}
+        applyState: () -> Void = {},
     ) -> Bool {
         guard resolved.source != configSource else {
             // ObservableObject subscribers expect will-change semantics.
@@ -61,16 +72,18 @@ extension TerminalController {
         let previousManagedConfigURL = managedConfigURL
         let nextConfig = prepared.rawValue
 
+        // The controller takes the config first: each surface reports the
+        // reload from inside ghostty_app_update_config (CONFIG_CHANGE, on
+        // this thread), and the font-size tracking it triggers reads
+        // `configuredFontSize` back from here.
+        applyPreparedConfig(prepared, source: source)
+
+        // Core's App.updateConfig hands the config to every surface the app
+        // owns, so a per-surface ghostty_surface_update_config here would
+        // apply it to each one a second time.
         if let app {
             ghostty_app_update_config(app, nextConfig)
         }
-
-        for bridge in retainedBridges {
-            guard let surface = bridge.rawSurface else { continue }
-            ghostty_surface_update_config(surface, nextConfig)
-        }
-
-        applyPreparedConfig(prepared, source: source)
 
         if let previousConfig {
             ghostty_config_free(previousConfig)
@@ -105,21 +118,39 @@ extension TerminalController {
 
         let userdata = Unmanaged.passUnretained(self).toOpaque()
 
-        var runtimeConfig = ghostty_runtime_config_s()
-        runtimeConfig.userdata = userdata
-        runtimeConfig.supports_selection_clipboard = true
-        runtimeConfig.wakeup_cb = terminalControllerWakeupCallback
-        runtimeConfig.action_cb = terminalControllerActionCallback
-        runtimeConfig.close_surface_cb = terminalControllerCloseSurfaceCallback
-        runtimeConfig.write_clipboard_cb = terminalControllerWriteClipboardCallback
-        runtimeConfig.read_clipboard_cb = terminalControllerReadClipboardCallback
-        runtimeConfig.confirm_read_clipboard_cb = terminalControllerConfirmReadClipboardCallback
+        var runtimeConfig = ghostty_runtime_config_s(
+            userdata: userdata,
+            supports_selection_clipboard: true,
+            wakeup_cb: terminalControllerWakeupCallback,
+            action_cb: { app, target, action in
+                terminalControllerActionCallback(appPtr: app, target: target, action: action)
+            },
+            read_clipboard_cb: terminalControllerReadClipboardCallback,
+            confirm_read_clipboard_cb: { userdata, confirm, state, request in
+                terminalControllerConfirmReadClipboardCallback(
+                    userdata: userdata,
+                    confirm: confirm,
+                    statePtr: state,
+                    request: request,
+                )
+            },
+            write_clipboard_cb: { userdata, clipboard, contents, count, confirm in
+                terminalControllerWriteClipboardCallback(
+                    userdata: userdata,
+                    clipboard: clipboard,
+                    contents: contents,
+                    contentsLen: count,
+                    confirm: confirm,
+                )
+            },
+            close_surface_cb: terminalControllerCloseSurfaceCallback,
+        )
 
         app = ghostty_app_new(&runtimeConfig, cfg)
     }
 
     private static func prepareConfig(
-        source: ConfigSource
+        source: ConfigSource,
     ) -> Result<PreparedConfig, ConfigurationIssue> {
         let resolvedContents: String
         let configPath: String
@@ -177,7 +208,7 @@ extension TerminalController {
                 try? FileManager.default.removeItem(at: managedConfigURL)
             }
             return .failure(
-                ConfigurationIssue("ghostty config diagnostics: \(diagnostics.joined(separator: " | "))")
+                ConfigurationIssue("ghostty config diagnostics: \(diagnostics.joined(separator: " | "))"),
             )
         }
 
@@ -185,17 +216,19 @@ extension TerminalController {
             PreparedConfig(
                 rawValue: rawValue,
                 managedConfigURL: managedConfigURL,
-                renderedContents: resolvedContents
-            )
+                renderedContents: resolvedContents,
+            ),
         )
     }
 
     private static func writeManagedConfig(contents: String) -> Result<URL, ConfigurationIssue> {
-        let url = FileManager.default.temporaryDirectory
+        let directory = managedConfigDirectory
+        let url = directory
             .appendingPathComponent("ghostty-config-\(UUID().uuidString)")
             .appendingPathExtension("conf")
 
         do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try contents.write(to: url, atomically: true, encoding: .utf8)
             return .success(url)
         } catch {
@@ -209,7 +242,8 @@ extension TerminalController {
 
         return (0 ..< count).compactMap { index in
             let diagnostic = ghostty_config_get_diagnostic(config, index)
-            guard let message = diagnostic.message else { return nil }
+            let messagePointer: UnsafePointer<CChar>? = diagnostic.message
+            guard let message = messagePointer else { return nil }
             return String(cString: message)
         }
     }
@@ -224,5 +258,20 @@ extension TerminalController {
         renderedConfigContents = prepared.renderedContents
         configSource = source
         lastConfigurationIssue = nil
+
+        let key = "background"
+        var background = ghostty_config_color_s()
+        _ = ghostty_config_get(prepared.rawValue, &background, key, UInt(key.utf8.count))
+        backgroundColor = TerminalColor(background)
+
+        let fontSizeKey = "font-size"
+        var fontSize: Float = 0
+        if ghostty_config_get(prepared.rawValue, &fontSize, fontSizeKey, UInt(fontSizeKey.utf8.count)) {
+            configuredFontSize = fontSize
+        }
+
+        for onChange in configObservers.values {
+            onChange()
+        }
     }
 }

@@ -38,7 +38,17 @@ public enum TerminalPasteboardContent {
     /// any other verbatim — then the string. The order matters: a file
     /// copied in Finder or Files carries both its URL and its display name
     /// as the string, and taking the string first pasted the name.
+    ///
+    /// A link that is only the string read as one is not a link: UIKit
+    /// offers `public.url` for any text that starts like a scheme
+    /// (`Worker: 04`, `C:\path`), and since iOS 17 that parse
+    /// percent-encodes whatever is not legal in a URL instead of failing,
+    /// so the whole text pasted as `Worker:%2004%0A…`. Such a URL is
+    /// dropped and the string pastes as it was copied.
     static func text(string: String?, urls: [URL]) -> String? {
+        let urls = urls.filter { url in
+            url.isFileURL || string.map { !isReading(of: $0, url) } ?? true
+        }
         if !urls.isEmpty {
             return urls
                 .map { $0.isFileURL ? TerminalShellEscape.escape($0.path) : $0.absoluteString }
@@ -46,6 +56,16 @@ public enum TerminalPasteboardContent {
         }
         guard let string, !string.isEmpty else { return nil }
         return string
+    }
+
+    /// Whether `url` spells nothing but `string`: the two match once each
+    /// is percent-decoded, which undoes whichever encoding the parse chose.
+    /// A string that is no valid encoding (`50% off`) compares as written.
+    static func isReading(of string: String, _ url: URL) -> Bool {
+        func decoded(_ text: String) -> String {
+            (text.removingPercentEncoding ?? text).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return decoded(url.absoluteString) == decoded(string)
     }
 
     #if canImport(UIKit)
@@ -61,8 +81,12 @@ public enum TerminalPasteboardContent {
         /// ``files(from:completion:)`` would; the edit menu asks this on
         /// every validation, so it stays on cheap pasteboard queries.
         static func hasContent(_ pasteboard: UIPasteboard = .general) -> Bool {
-            if pasteboard.hasStrings || pasteboard.hasURLs || pasteboard.hasImages { return true }
-            if pasteboard.contains(pasteboardTypes: [UTType.fileURL.identifier]) { return true }
+            if pasteboard.hasStrings || pasteboard.hasURLs || pasteboard.hasImages {
+                return true
+            }
+            if pasteboard.contains(pasteboardTypes: [UTType.fileURL.identifier]) {
+                return true
+            }
             return TerminalFileStaging.fileType(among: pasteboard.types) != nil
         }
 
@@ -81,14 +105,29 @@ public enum TerminalPasteboardContent {
             return text(string: pasteboard.hasStrings ? pasteboard.string : nil, urls: urls)
         }
 
+        /// Whether ``text(from:)`` would find anything, asked through the
+        /// pasteboard's detection API, which reads no contents (and so
+        /// raises no paste prompt).
+        static func hasText(in pasteboard: UIPasteboard = .general) -> Bool {
+            pasteboard.hasStrings
+                || pasteboard.hasURLs
+                || pasteboard.contains(pasteboardTypes: [UTType.fileURL.identifier])
+        }
+
         /// Every item's `public.file-url`, whatever form the pasteboard
         /// stored it in.
         static func fileURLs(in pasteboard: UIPasteboard) -> [URL] {
             pasteboard.items.compactMap { item -> URL? in
                 guard let value = item[UTType.fileURL.identifier] else { return nil }
-                if let url = value as? URL { return url }
-                if let data = value as? Data { return URL(dataRepresentation: data, relativeTo: nil) }
-                if let string = value as? String { return URL(string: string) }
+                if let url = value as? URL {
+                    return url
+                }
+                if let data = value as? Data {
+                    return URL(dataRepresentation: data, relativeTo: nil)
+                }
+                if let string = value as? String {
+                    return URL(string: string)
+                }
                 return nil
             }
             .filter(\.isFileURL)
@@ -100,7 +139,7 @@ public enum TerminalPasteboardContent {
         @MainActor
         static func files(
             from pasteboard: UIPasteboard = .general,
-            completion: @escaping @MainActor (String?) -> Void
+            completion: @escaping @MainActor (String?) -> Void,
         ) {
             let items = pasteboard.itemProviders.compactMap { provider in
                 TerminalFileStaging.fileType(among: provider.registeredTypeIdentifiers)
@@ -136,8 +175,14 @@ public enum TerminalPasteboardContent {
         static func text(from pasteboard: NSPasteboard = .general) -> String? {
             text(
                 string: pasteboard.string(forType: .string),
-                urls: (pasteboard.readObjects(forClasses: [NSURL.self]) as? [URL]) ?? []
+                urls: (pasteboard.readObjects(forClasses: [NSURL.self]) as? [URL]) ?? [],
             )
+        }
+
+        /// Whether ``text(from:)`` would find anything, without reading it.
+        static func hasText(in pasteboard: NSPasteboard = .general) -> Bool {
+            pasteboard.availableType(from: [.string]) != nil
+                || pasteboard.canReadObject(forClasses: [NSURL.self])
         }
     #endif
 }

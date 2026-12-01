@@ -47,6 +47,12 @@ public final class TerminalController {
 
     static let defaultRenderedConfig = TerminalConfiguration.default.rendered
     private static var runtimeInitialized = false
+    // Ghostty retains the argv slice globally, even when its length is zero.
+    private static let runtimeArguments: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?> = {
+        let arguments = UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>.allocate(capacity: 1)
+        arguments.initialize(to: nil)
+        return arguments
+    }()
 
     nonisolated(unsafe) var app: ghostty_app_t?
     nonisolated(unsafe) var config: ghostty_config_t?
@@ -64,17 +70,32 @@ public final class TerminalController {
     }
 
     private var wakeupObservers: [ObjectIdentifier: WakeupObserver] = [:]
+    nonisolated let wakeupGate = TerminalWakeupGate()
 
     func addWakeupObserver(
         _ key: ObjectIdentifier,
         shouldProcess: @escaping () -> Bool,
-        onWakeup: @escaping () -> Void
+        onWakeup: @escaping () -> Void,
     ) {
         wakeupObservers[key] = WakeupObserver(shouldProcess: shouldProcess, onWakeup: onWakeup)
     }
 
     func removeWakeupObserver(_ key: ObjectIdentifier) {
         wakeupObservers.removeValue(forKey: key)
+    }
+
+    /// One state's interest in a new effective config. The config changes
+    /// through the controller as well as through a state — a platform view
+    /// whose delegate is not the state switches the color scheme here — and
+    /// several states can share one controller.
+    private(set) var configObservers: [ObjectIdentifier: () -> Void] = [:]
+
+    func addConfigObserver(_ key: ObjectIdentifier, onChange: @escaping () -> Void) {
+        configObservers[key] = onChange
+    }
+
+    func removeConfigObserver(_ key: ObjectIdentifier) {
+        configObservers.removeValue(forKey: key)
     }
 
     // MARK: - Config Resolution State
@@ -92,6 +113,18 @@ public final class TerminalController {
 
     /// The currently active color scheme.
     public private(set) var effectiveColorScheme: TerminalColorScheme = .light
+
+    /// The effective config's `background`.
+    public internal(set) var backgroundColor = TerminalColor(red: 0x28, green: 0x2C, blue: 0x34)
+
+    /// The effective config's `font-size`: what a surface without its own
+    /// `TerminalSurfaceOptions.fontSize` starts at, and what Cmd+0
+    /// (`reset_font_size`) returns every surface to. Read back from Ghostty
+    /// rather than worked out here, because three layers can set it — a
+    /// config file, `TerminalConfiguration.default` (10 points on iOS and
+    /// Mac Catalyst, 14 elsewhere), and Ghostty's own per-OS default when
+    /// neither does. No surface exists before the first config loads.
+    var configuredFontSize: Float = 0
 
     // MARK: - Public Accessors
 
@@ -113,11 +146,11 @@ public final class TerminalController {
     /// Creates a controller with a fully custom configuration.
     public convenience init(
         configuration: TerminalConfiguration,
-        theme: TerminalTheme = .default
+        theme: TerminalTheme = .default,
     ) {
         self.init(
             configSource: .generated(configuration.rendered),
-            theme: theme
+            theme: theme,
         )
     }
 
@@ -130,21 +163,21 @@ public final class TerminalController {
     ///     }
     public convenience init(
         theme: TerminalTheme = .default,
-        configure: (inout TerminalConfiguration.Builder) -> Void
+        configure: (inout TerminalConfiguration.Builder) -> Void,
     ) {
         self.init(
             configuration: TerminalConfiguration(
                 startingFrom: .default,
-                configure: configure
+                configure: configure,
             ),
-            theme: theme
+            theme: theme,
         )
     }
 
     /// Creates a controller that loads its configuration from a file.
     public convenience init(
         configFilePath: String?,
-        theme: TerminalTheme = .default
+        theme: TerminalTheme = .default,
     ) {
         guard let configFilePath else {
             self.init(configSource: .none, theme: theme)
@@ -157,7 +190,7 @@ public final class TerminalController {
     public init(
         configSource: ConfigSource = .none,
         theme: TerminalTheme = .default,
-        terminalConfiguration: TerminalConfiguration = .init()
+        terminalConfiguration: TerminalConfiguration = .init(),
     ) {
         Self.initializeRuntimeIfNeeded()
 
@@ -175,7 +208,9 @@ public final class TerminalController {
         reconfigure()
         // The theme pass loading does not make a rejected base config
         // load; the fallback is what a host reads here after init.
-        if let baseIssue { lastConfigurationIssue = baseIssue }
+        if let baseIssue {
+            lastConfigurationIssue = baseIssue
+        }
         createApp()
     }
 
@@ -193,7 +228,7 @@ public final class TerminalController {
     @discardableResult
     func setColorScheme(
         _ scheme: TerminalColorScheme,
-        willChange: (() -> Void)?
+        willChange: (() -> Void)?,
     ) -> Bool {
         let previous = effectiveColorScheme
         guard scheme != previous else {
@@ -207,7 +242,7 @@ public final class TerminalController {
         guard applyResolvedConfig(
             resolved,
             willChange: willChange,
-            applyState: { effectiveColorScheme = scheme }
+            applyState: { effectiveColorScheme = scheme },
         ) else {
             return false
         }
@@ -230,14 +265,14 @@ public final class TerminalController {
     @discardableResult
     func setTheme(
         _ theme: TerminalTheme,
-        willChange: (() -> Void)?
+        willChange: (() -> Void)?,
     ) -> Bool {
         guard theme != self.theme else { return false }
         let resolved = resolveEffectiveConfig(theme: theme)
         return applyResolvedConfig(
             resolved,
             willChange: willChange,
-            applyState: { self.theme = theme }
+            applyState: { self.theme = theme },
         )
     }
 
@@ -246,7 +281,7 @@ public final class TerminalController {
     /// Updates per-session configuration overrides and reconfigures.
     @discardableResult
     public func setTerminalConfiguration(
-        _ terminalConfiguration: TerminalConfiguration
+        _ terminalConfiguration: TerminalConfiguration,
     ) -> Bool {
         setTerminalConfiguration(terminalConfiguration, willChange: nil)
     }
@@ -254,14 +289,14 @@ public final class TerminalController {
     @discardableResult
     func setTerminalConfiguration(
         _ terminalConfiguration: TerminalConfiguration,
-        willChange: (() -> Void)?
+        willChange: (() -> Void)?,
     ) -> Bool {
         guard terminalConfiguration != self.terminalConfiguration else { return false }
         let resolved = resolveEffectiveConfig(terminalConfiguration: terminalConfiguration)
         return applyResolvedConfig(
             resolved,
             willChange: willChange,
-            applyState: { self.terminalConfiguration = terminalConfiguration }
+            applyState: { self.terminalConfiguration = terminalConfiguration },
         )
     }
 
@@ -273,19 +308,19 @@ public final class TerminalController {
     }
 
     private func resolveEffectiveConfig() -> (
-        source: ConfigSource, contents: String
+        source: ConfigSource, contents: String,
     ) {
         resolveEffectiveConfig(
             theme: theme,
             terminalConfiguration: terminalConfiguration,
-            colorScheme: effectiveColorScheme
+            colorScheme: effectiveColorScheme,
         )
     }
 
     private func resolveEffectiveConfig(
         theme: TerminalTheme? = nil,
         terminalConfiguration: TerminalConfiguration? = nil,
-        colorScheme: TerminalColorScheme? = nil
+        colorScheme: TerminalColorScheme? = nil,
     ) -> (source: ConfigSource, contents: String) {
         let nextTheme = theme ?? self.theme
         let nextTerminalConfiguration = terminalConfiguration ?? self.terminalConfiguration
@@ -298,7 +333,7 @@ public final class TerminalController {
         let contents = GhosttyConfigRenderer.render(
             baseContents: baseConfigTemplate,
             configuration: nextTerminalConfiguration,
-            theme: themeConfig
+            theme: themeConfig,
         )
         return (.generated(contents), contents)
     }
@@ -319,19 +354,26 @@ public final class TerminalController {
         }
 
         tick()
-        for observer in observers { observer.onWakeup() }
+        for observer in observers {
+            observer.onWakeup()
+        }
     }
 
     private static func initializeRuntimeIfNeeded() {
         guard !runtimeInitialized else { return }
         runtimeInitialized = true
         GhosttyRuntimeResources.configureEnvironment()
-        ghostty_init(0, nil)
+        TerminalLocaleEnvironment.configureEnvironment()
+        ghostty_init(0, runtimeArguments)
     }
 
     deinit {
-        if let app { ghostty_app_free(app) }
-        if let config { ghostty_config_free(config) }
+        if let app {
+            ghostty_app_free(app)
+        }
+        if let config {
+            ghostty_config_free(config)
+        }
         if let managedConfigURL {
             try? FileManager.default.removeItem(at: managedConfigURL)
         }

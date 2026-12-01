@@ -36,7 +36,7 @@ if [[ "$INPUT_PATH" == *.zip ]]; then
     XCFRAMEWORK_PATH=$(find "$TEMP_DIR" -maxdepth 1 -name "*.xcframework" -type d | head -1)
 fi
 
-if [ -z "$XCFRAMEWORK_PATH" ] || [ ! -d "$XCFRAMEWORK_PATH" ]; then
+if [ ! -d "$XCFRAMEWORK_PATH" ]; then
     echo "[!] xcframework not found in input: $INPUT_PATH"
     exit 1
 fi
@@ -65,6 +65,7 @@ libraries = info.get("AvailableLibraries")
 if not isinstance(libraries, list) or not libraries:
     raise SystemExit("[!] AvailableLibraries is empty or missing")
 
+first_notices = None
 for library in libraries:
     identifier = library.get("LibraryIdentifier")
     library_path = library.get("LibraryPath")
@@ -93,6 +94,16 @@ for library in libraries:
         if not os.path.exists(required_path):
             raise SystemExit(f"[!] {identifier} missing required file: {required_path}")
 
+    notices = os.path.join(headers_dir, "Licenses")
+    framework_root = os.path.realpath(xcframework)
+    if os.path.commonpath([framework_root, os.path.realpath(notices)]) != framework_root:
+        raise SystemExit(f"[!] {identifier} notices escape the xcframework through an alias")
+    collector = os.path.join(os.getcwd(), "Script", "stage-source-notices.sh")
+    subprocess.run([collector, "--check", notices], check=True)
+    if first_notices is not None:
+        subprocess.run([collector, "--compare", first_notices, notices], check=True)
+    first_notices = notices
+
     actual_architectures = set(
         subprocess.check_output(["lipo", "-archs", archive_path], text=True).split()
     )
@@ -115,6 +126,23 @@ for library in libraries:
             f"[!] {identifier} architectures must be {sorted(expected_architectures)}, "
             f"got {sorted(actual_architectures)}"
         )
+
+    # GNU libintl is LGPL; linked statically it would put a relinking
+    # obligation on every host app (issue #88). Patch 0021 and -Di18n=false
+    # keep it out; this keeps it from coming back unnoticed.
+    for architecture in sorted(actual_architectures):
+        symbols = subprocess.run(
+            ["nm", "-g", "-U", "-arch", architecture, archive_path],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.split()
+        libintl_symbols = sorted({symbol for symbol in symbols if "libintl_" in symbol})
+        if libintl_symbols:
+            raise SystemExit(
+                f"[!] {identifier} ({architecture}) links GNU libintl (LGPL): "
+                f"{', '.join(libintl_symbols[:5])}"
+            )
 
     with open(modulemap_path, "r", encoding="utf-8") as handle:
         modulemap = handle.read()

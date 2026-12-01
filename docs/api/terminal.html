@@ -85,11 +85,16 @@ public final class TerminalViewState: ObservableObject {
     #endif
     #endif
 
-    /// Opt-in for the iOS long-press text-selection flow.
-    public var onTextSelectionRequest: ((TerminalTextSelectionRequest) -&gt; Void)?
     /// Presents OSC 52 reads/writes and flagged pastes; nil denies a
     /// program's request silently and allows a user paste.
     public var onClipboardConfirmationRequest: ((TerminalClipboardConfirmationRequest) -&gt; Void)?
+    /// The URL of the highlighted link under the pointer, nil as it leaves;
+    /// called before the sendMousePos that found it returns.
+    public var onHoverLink: ((String?) -&gt; Void)?
+
+    /// A cmd-clicked link; true when the host opened it. nil (or false)
+    /// leaves it to Ghostty, which opens no terminal link on macOS or iOS.
+    public var onOpenURL: ((_ url: String, _ kind: TerminalOpenURLKind) -&gt; Bool)?
 
     public var renderedConfig: String { get }
     public var effectiveColorScheme: TerminalColorScheme { get }
@@ -105,6 +110,18 @@ public final class TerminalViewState: ObservableObject {
     public func performBindingAction(_ action: String) -&gt; Bool
     public func jumpToPrompt(by offset: Int16) -&gt; Bool
     public func scrollToRow(_ row: UInt) -&gt; Bool
+    public var isMouseCaptured: Bool { get }
+    public func sendMousePos(x: Double, y: Double, modifiers: TerminalInputModifiers = [])
+    public func sendMouseButton(
+        state: ghostty_input_mouse_state_e,
+        button: ghostty_input_mouse_button_e,
+        modifiers: TerminalInputModifiers = []
+    ) -&gt; Bool
+    public func sendMouseScroll(
+        x: Double,
+        y: Double,
+        mods: TerminalScrollModifiers = TerminalScrollModifiers(precision: true)
+    )
     public func adopt(colorScheme: ColorScheme)
     public func adopt(terminalColorScheme colorScheme: TerminalColorScheme)
     public func setTheme(_ theme: TerminalTheme) -&gt; Bool
@@ -186,6 +203,8 @@ public final class TerminalController {
     public func readViewportText() -&gt; String?
     public func receive(_ data: Data)
     public func receive(_ string: String)
+    public func receiveReplay(_ data: Data)
+    @discardableResult public func discardPendingOutput() -&gt; Int
     public func sendInput(_ data: Data)
     public func finish(exitCode: UInt32, runtimeMilliseconds: UInt64)
 }
@@ -208,13 +227,19 @@ public final class TerminalController {
     func terminalDidClose(processAlive: Bool)
 }
 
-@MainActor public protocol TerminalSurfaceTextSelectionRequestDelegate {
-    func terminalDidRequestTextSelection(_ request: TerminalTextSelectionRequest)
-}
-
 @MainActor public protocol TerminalSurfaceLifecycleDelegate {
     func terminalDidAttachSurface(_ surface: TerminalSurface)
     func terminalDidDetachSurface()
+}
+
+// Takes every link: Ghostty is told the host opened it.
+@MainActor public protocol TerminalSurfaceOpenURLDelegate {
+    func terminalDidRequestOpenURL(_ url: String, kind: TerminalOpenURLKind)
+}
+
+// Decides per link; false leaves it to Ghostty's opener.
+@MainActor public protocol TerminalSurfaceOpenURLHandlingDelegate {
+    func terminalShouldHandleOpenURL(_ url: String, kind: TerminalOpenURLKind) -&gt; Bool
 }
 </code></pre>
 

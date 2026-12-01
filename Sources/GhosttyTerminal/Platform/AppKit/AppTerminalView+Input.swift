@@ -84,7 +84,7 @@
                 characters: equivalent,
                 charactersIgnoringModifiers: equivalent,
                 isARepeat: event.isARepeat,
-                keyCode: event.keyCode
+                keyCode: event.keyCode,
             ) else {
                 return false
             }
@@ -110,20 +110,18 @@
                 return
             }
 
-            if TerminalKeyEventHandler.shouldReplayInterpretedCommand(selector) {
-                inputHandler?.recordInterpretedCommand(selector)
-            }
+            inputHandler?.recordInterpretedCommand(selector)
         }
 
         @IBAction open func copy(_: Any?) {
             _ = copySelectedTextToPasteboard()
         }
 
-        @IBAction func paste(_: Any?) {
+        @IBAction open func paste(_: Any?) {
             if let text = NSPasteboard.general.string(forType: .string) {
                 TerminalDebugLog.log(
                     .input,
-                    "paste binding bytes=\(text.utf8.count) lines=\(TerminalInputText.lineCount(in: text))"
+                    "paste binding bytes=\(text.utf8.count) lines=\(TerminalInputText.lineCount(in: text))",
                 )
             }
             _ = surface?.performBindingAction("paste_from_clipboard")
@@ -133,13 +131,23 @@
             _ = surface?.performBindingAction("select_all")
         }
 
-        internal func mousePoint(from event: NSEvent) -> (x: CGFloat, y: CGFloat) {
-            let point = convert(event.locationInWindow, from: nil)
-            return (point.x, bounds.height - point.y)
+        func mousePoint(from event: NSEvent) -> (x: CGFloat, y: CGFloat) {
+            let point = surfacePoint(convert(event.locationInWindow, from: nil))
+            return (point.x, point.y)
+        }
+
+        /// `TerminalSurfaceCoordinator.pointerRowOffsetPixels`, in points.
+        var pointerRowOffset: CGFloat {
+            let pixels = core.pointerRowOffsetPixels
+            guard pixels != 0 else { return 0 }
+            return CGFloat(pixels) / (window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2)
         }
 
         override open func mouseDown(with event: NSEvent) {
             window?.makeFirstResponder(self)
+            // Hit testing counts whole rows: a viewport smooth scrolling
+            // left between two is brought to one before the click lands.
+            core.settleScrollForPointer()
             let (x, y) = mousePoint(from: event)
             let mods = TerminalInputModifiers(from: event.modifierFlags)
             pointer.pendingSelectionMenuPoint = nil
@@ -147,7 +155,7 @@
             surface?.sendMouseButton(
                 state: GHOSTTY_MOUSE_PRESS,
                 button: GHOSTTY_MOUSE_LEFT,
-                mods: mods.ghosttyMods
+                mods: mods.ghosttyMods,
             )
         }
 
@@ -158,12 +166,13 @@
             surface?.sendMouseButton(
                 state: GHOSTTY_MOUSE_RELEASE,
                 button: GHOSTTY_MOUSE_LEFT,
-                mods: mods.ghosttyMods
+                mods: mods.ghosttyMods,
             )
         }
 
         override open func rightMouseDown(with event: NSEvent) {
             window?.makeFirstResponder(self)
+            core.settleScrollForPointer()
             let (x, y) = mousePoint(from: event)
             let mods = TerminalInputModifiers(from: event.modifierFlags)
             surface?.sendMousePos(x: x, y: y, mods: mods.ghosttyMods)
@@ -174,7 +183,7 @@
             surface?.sendMouseButton(
                 state: GHOSTTY_MOUSE_PRESS,
                 button: GHOSTTY_MOUSE_RIGHT,
-                mods: mods.ghosttyMods
+                mods: mods.ghosttyMods,
             )
         }
 
@@ -190,7 +199,7 @@
             surface?.sendMouseButton(
                 state: GHOSTTY_MOUSE_RELEASE,
                 button: GHOSTTY_MOUSE_RIGHT,
-                mods: mods.ghosttyMods
+                mods: mods.ghosttyMods,
             )
         }
 
@@ -204,13 +213,14 @@
 
         override open func otherMouseDown(with event: NSEvent) {
             window?.makeFirstResponder(self)
+            core.settleScrollForPointer()
             let (x, y) = mousePoint(from: event)
             let mods = TerminalInputModifiers(from: event.modifierFlags)
             surface?.sendMousePos(x: x, y: y, mods: mods.ghosttyMods)
             surface?.sendMouseButton(
                 state: GHOSTTY_MOUSE_PRESS,
                 button: GHOSTTY_MOUSE_MIDDLE,
-                mods: mods.ghosttyMods
+                mods: mods.ghosttyMods,
             )
         }
 
@@ -221,7 +231,7 @@
             surface?.sendMouseButton(
                 state: GHOSTTY_MOUSE_RELEASE,
                 button: GHOSTTY_MOUSE_MIDDLE,
-                mods: mods.ghosttyMods
+                mods: mods.ghosttyMods,
             )
         }
 
@@ -231,9 +241,9 @@
             surface?.sendMousePos(x: x, y: y, mods: mods.ghosttyMods)
         }
 
-        // ghostty clears link hover only on a negative position; the
-        // tracking area stops delivering mouseMoved outside the view. Skipped
-        // during a drag, where mouseDragged keeps reporting real positions.
+        /// ghostty clears link hover only on a negative position; the
+        /// tracking area stops delivering mouseMoved outside the view. Skipped
+        /// during a drag, where mouseDragged keeps reporting real positions.
         override open func mouseExited(with event: NSEvent) {
             guard NSEvent.pressedMouseButtons == 0 else { return }
             let mods = TerminalInputModifiers(from: event.modifierFlags)
@@ -253,14 +263,26 @@
         }
 
         override open func scrollWheel(with event: NSEvent) {
+            smoothScrollWillScroll(event)
+            defer { smoothScrollDidScroll(event) }
             let scrollMods = TerminalScrollModifiers(
                 precision: event.hasPreciseScrollingDeltas,
-                momentum: TerminalScrollModifiers.momentumFrom(phase: event.momentumPhase)
+                momentum: TerminalScrollModifiers.momentumFrom(phase: event.momentumPhase),
             )
+            // A precise delta is in view points and Ghostty reads it as
+            // pixels (`TerminalScrollDistance`). A wheel notch is a line
+            // count and takes no scale.
+            var delta = CGPoint(x: event.scrollingDeltaX, y: event.scrollingDeltaY)
+            if event.hasPreciseScrollingDeltas {
+                delta = TerminalScrollDistance.scrollPixels(
+                    for: delta,
+                    displayScale: CGFloat(currentScaleFactor()),
+                )
+            }
             surface?.sendMouseScroll(
-                x: event.scrollingDeltaX,
-                y: event.scrollingDeltaY,
-                mods: scrollMods.rawValue
+                x: Double(delta.x),
+                y: Double(delta.y),
+                mods: scrollMods.rawValue,
             )
         }
 
@@ -271,7 +293,7 @@
 
         private func keyIsBinding(
             _ event: NSEvent,
-            on surface: TerminalSurface
+            on surface: TerminalSurface,
         ) -> Bool {
             guard let rawSurface = surface.rawValue else {
                 return false

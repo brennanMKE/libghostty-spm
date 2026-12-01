@@ -6,6 +6,7 @@
 //
 
 #if canImport(UIKit)
+    import DisplayLink
     import GhosttyKit
     import UIKit
 
@@ -26,9 +27,11 @@
         var momentumScroll: MomentumScrollState = .init()
         var focusBridge: FocusBridgeState = .init()
         var textInputBridge: TextInputBridgeState = .init()
+        var touchSelection: TouchSelectionState = .init()
+        var fontZoom: FontZoomState = .init()
         #if !targetEnvironment(macCatalyst)
             var softwareKeyboard: SoftwareKeyboardState = .init()
-            var fontZoom: FontZoomState = .init()
+            var systemScroll: SystemScrollState = .init()
         #endif
 
         lazy var selectionContextMenuInteraction = UIContextMenuInteraction(delegate: self)
@@ -42,7 +45,7 @@
             if let interaction = _selectionEditMenuInteraction as? UIEditMenuInteraction {
                 return interaction
             }
-            let interaction = UIEditMenuInteraction(delegate: nil)
+            let interaction = UIEditMenuInteraction(delegate: self)
             addInteraction(interaction)
             _selectionEditMenuInteraction = interaction
             return interaction
@@ -80,6 +83,66 @@
             }
         #endif
 
+        /// Terminal-local touch selection and the native edit menu on iOS, on by default.
+        /// Single tap clears selection or a menu, otherwise opens an http or https link,
+        /// or clicks and toggles the keyboard.
+        /// Double tap selects a word, triple tap selects a row.
+        /// Selection gestures and menus leave keyboard visibility unchanged.
+        /// Long press selects a word, or opens the menu over blank cells;
+        /// one finger extends a selection and two fingers scroll locally.
+        /// Set false to opt out: no touch selection at all, a tap opens a link or clicks and toggles the keyboard.
+        /// Mac Catalyst always uses the pointer selection path; there this stays false.
+        open var usesInlineTextSelection: Bool {
+            get { touchSelection.enabled }
+            set {
+                #if !targetEnvironment(macCatalyst)
+                    if !newValue {
+                        dismissTouchSelection()
+                    }
+                    touchSelection.enabled = newValue
+                    updateTouchSelectionGestures()
+                #endif
+            }
+        }
+
+        /// Shows the system text loupe over the moving endpoint while a finger
+        /// drags a selection handle or extends a selection, on by default.
+        /// It needs iOS 17 or later and never appears on visionOS or Mac Catalyst.
+        open var usesTouchSelectionLoupe: Bool {
+            get { touchSelection.loupeEnabled }
+            set {
+                if !newValue {
+                    endTouchSelectionLoupe()
+                }
+                touchSelection.loupeEnabled = newValue
+            }
+        }
+
+        /// The caret the loupe tracks for the moving endpoint, in view points.
+        /// `cellRect` is the endpoint's cell; the default is a 2-point bar on
+        /// its leading edge for the start, its trailing edge for the end.
+        /// Return `.null` to let the loupe follow the finger alone.
+        open func touchSelectionLoupeCaretRect(forEndpointCell cellRect: CGRect, isStart: Bool) -> CGRect {
+            CGRect(x: isStart ? cellRect.minX : cellRect.maxX - 2, y: cellRect.minY, width: 2, height: cellRect.height)
+        }
+
+        /// Builds the menu when no text is selected, on iOS 16 and later.
+        /// Override to localize, group or reorder the default actions and system menus.
+        /// Action identifiers are terminal.openLink, terminal.paste, terminal.select and terminal.selectAll.
+        /// The returned elements include UIKit's AutoFill menu when available.
+        /// The host owns the complete menu, including grouping and separators.
+        open func touchMenuItems(for context: TerminalTouchMenuContext) -> [UIMenuElement] {
+            defaultTouchMenuItems(at: context.sourcePoint, selecting: false) + context.systemMenuItems
+        }
+
+        /// Builds the menu while text is selected, independently of touchMenuItems(for:).
+        /// Action identifiers are terminal.openLink, terminal.copy, terminal.paste and terminal.selectAll.
+        /// The returned elements include UIKit's AutoFill menu when available.
+        /// Use the context's text snapshot in host handlers and capture owners weakly.
+        open func touchSelectionMenuItems(for context: TerminalTouchSelectionMenuContext) -> [UIMenuElement] {
+            defaultTouchMenuItems(at: context.sourcePoint, selecting: true) + context.systemMenuItems
+        }
+
         open weak var delegate: (any TerminalSurfaceViewDelegate)? {
             get { core.delegate }
             set { core.delegate = newValue }
@@ -92,17 +155,7 @@
 
         open var configuration: TerminalSurfaceOptions {
             get { core.configuration }
-            set {
-                #if !targetEnvironment(macCatalyst)
-                    // SwiftUI stamps the options on every update; only a
-                    // changed fontSize rebuilds the surface at a new size,
-                    // so only then does the pinch counter follow it.
-                    if newValue.fontSize != core.configuration.fontSize {
-                        fontZoom.currentFontSize = newValue.fontSize ?? 14
-                    }
-                #endif
-                core.configuration = newValue
-            }
+            set { core.configuration = newValue }
         }
 
         /// Whether this surface should keep drawing — the UIKit twin of the
@@ -112,6 +165,14 @@
         /// and session — only rendering stops and the display link is
         /// released.
         open func setSurfaceVisible(_ visible: Bool) {
+            if !visible {
+                stopMomentumScrolling(sendTerminalEndEvent: false)
+                dismissTouchSelection()
+            }
+            #if !targetEnvironment(macCatalyst)
+                // A surface that is not drawn takes no scroll gesture.
+                systemScroll.driver?.panGestureRecognizer.isEnabled = visible
+            #endif
             core.setDisplayVisible(visible)
         }
 
@@ -144,6 +205,7 @@
             updateDisplayScale()
 
             core.isAttached = { [weak self] in self?.window != nil }
+            core.displayLinkContext = .view(self)
             core.scaleFactor = { [weak self] in
                 Double(self?.resolvedDisplayScale() ?? UITerminalView.fallbackDisplayScale)
             }
@@ -156,8 +218,8 @@
                 config.platform_tag = GHOSTTY_PLATFORM_IOS
                 config.platform = ghostty_platform_u(
                     ios: ghostty_platform_ios_s(
-                        uiview: Unmanaged.passUnretained(self).toOpaque()
-                    )
+                        uiview: Unmanaged.passUnretained(self).toOpaque(),
+                    ),
                 )
             }
             core.onMetricsUpdate = { [weak self] in
@@ -165,12 +227,24 @@
             }
             core.onCellSizeDidChange = { [weak self] in
                 self?.refreshTextInputGeometry(reason: "cell-size-action")
+                #if !targetEnvironment(macCatalyst)
+                    self?.systemScrollSyncFromEngine()
+                #endif
             }
+            #if !targetEnvironment(macCatalyst)
+                core.bridge.onScrollbarChange = { [weak self] in
+                    self?.systemScrollBarChanged()
+                }
+                core.wakeupSkipsDraw = { [weak self] in
+                    self?.systemScrollMovedRecently ?? false
+                }
+            #endif
             core.onMouseShape = { [weak self] shape in
                 self?.applyMouseShape(shape)
             }
             core.onPostRender = { [weak self] in
                 self?.enforceSublayerScale()
+                self?.refreshTouchSelection()
             }
 
             setupApplicationLifecycleObservers()
@@ -178,33 +252,34 @@
             setupPlatformInput()
             #if !targetEnvironment(macCatalyst)
                 setupKeyboardObservers()
+                installSystemScrollDriver()
             #endif
         }
 
         open func selectionMenuPoint(at point: CGPoint) -> CGPoint? {
             logPointerSelectionDiagnostics(
                 context: "selectionMenuPoint",
-                point: point
+                point: point,
             )
             if let rect = pointer.lastSelectionRect {
                 let pointIsInsidePointerSelection = rect.insetBy(dx: -4, dy: -4).contains(point)
                 guard pointIsInsidePointerSelection else {
                     TerminalDebugLog.log(
                         .input,
-                        "selection menu miss point=\(NSCoder.string(for: point)) outside pointer selection"
+                        "selection menu miss point=\(NSCoder.string(for: point)) outside pointer selection",
                     )
                     return nil
                 }
                 guard surface?.hasSelection() == true else {
                     TerminalDebugLog.log(
                         .input,
-                        "selection menu miss point=\(NSCoder.string(for: point)) inside pointer selection without active selection"
+                        "selection menu miss point=\(NSCoder.string(for: point)) inside pointer selection without active selection",
                     )
                     return nil
                 }
                 TerminalDebugLog.log(
                     .input,
-                    "selection menu hit point=\(NSCoder.string(for: point)) inside pointer selection"
+                    "selection menu hit point=\(NSCoder.string(for: point)) inside pointer selection",
                 )
                 return point
             }
@@ -212,7 +287,7 @@
             guard surface?.hasSelection() == true else {
                 TerminalDebugLog.log(
                     .input,
-                    "selection menu miss point=\(NSCoder.string(for: point))"
+                    "selection menu miss point=\(NSCoder.string(for: point))",
                 )
                 return nil
             }
@@ -220,14 +295,14 @@
             guard surface?.selectionContainsQuicklookWord() == true else {
                 TerminalDebugLog.log(
                     .input,
-                    "selection menu miss point=\(NSCoder.string(for: point)) outside quicklook word"
+                    "selection menu miss point=\(NSCoder.string(for: point)) outside quicklook word",
                 )
                 return nil
             }
 
             TerminalDebugLog.log(
                 .input,
-                "selection menu hit point=\(NSCoder.string(for: point))"
+                "selection menu hit point=\(NSCoder.string(for: point))",
             )
             return point
         }
@@ -241,14 +316,14 @@
                 // the responder chain (canPerformAction), so Copy shows
                 // exactly when a selection exists.
                 selectionEditMenuInteraction.presentEditMenu(
-                    with: UIEditMenuConfiguration(identifier: nil, sourcePoint: point)
+                    with: UIEditMenuConfiguration(identifier: nil, sourcePoint: point),
                 )
             } else {
                 let menu = UIMenuController.shared
                 menu.menuItems = nil
                 menu.showMenu(
                     from: self,
-                    rect: CGRect(x: point.x, y: point.y, width: 1, height: 1)
+                    rect: CGRect(x: point.x, y: point.y, width: 1, height: 1),
                 )
                 menu.update()
             }
@@ -256,14 +331,18 @@
 
         @discardableResult
         open func copySelectedTextToPasteboard() -> Bool {
+            if touchSelection.range != nil {
+                return copyTouchSelection()
+            }
             #if DEBUG
                 if ProcessInfo.processInfo.arguments.contains("--ui-testing") {
                     accessibilityValue = nil
                 }
             #endif
-            guard let text = surface?.readSelection(), !text.isEmpty else {
+            guard let selection = surface?.readSelectionResult(), !selection.text.isEmpty else {
                 return false
             }
+            let text = TerminalCopyText.clean(selection.text, startColumn: selectionStartColumn(selection))
             UIPasteboard.general.string = text
             #if DEBUG
                 if ProcessInfo.processInfo.arguments.contains("--ui-testing") {
@@ -272,13 +351,13 @@
             #endif
             TerminalDebugLog.log(
                 .input,
-                "selection copied bytes=\(text.utf8.count) lines=\(TerminalInputText.lineCount(in: text))"
+                "selection copied bytes=\(text.utf8.count) lines=\(TerminalInputText.lineCount(in: text))",
             )
             return true
         }
 
         open func selectionContextMenuConfiguration(
-            at _: CGPoint
+            at _: CGPoint,
         ) -> UIContextMenuConfiguration {
             UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
                 UIMenu(children: self?.selectionContextMenuElements() ?? [])
@@ -287,8 +366,8 @@
 
         open func selectionContextMenuElements() -> [UIMenuElement] {
             let copy = UIAction(
-                title: "Copy",
-                image: UIImage(systemName: "doc.on.doc")
+                title: String(localized: "Copy", bundle: .ghosttyTerminal),
+                image: UIImage(systemName: "doc.on.doc"),
             ) { [weak self] _ in
                 self?.copySelectedTextToPasteboard()
             }
@@ -305,13 +384,13 @@
                     self,
                     selector: #selector(keyboardDidShow),
                     name: UIResponder.keyboardDidShowNotification,
-                    object: nil
+                    object: nil,
                 )
                 NotificationCenter.default.addObserver(
                     self,
                     selector: #selector(keyboardDidHide),
                     name: UIResponder.keyboardDidHideNotification,
-                    object: nil
+                    object: nil,
                 )
             }
 
@@ -325,8 +404,25 @@
                 softwareKeyboard.isVisible = true
             }
 
-            @objc func keyboardDidHide(_: Notification) {
-                softwareKeyboard.isVisible = false
+            /// A hide whose end frame is still on screen is the software
+            /// keys collapsing to the accessory bar: iOS 27 posts it when
+            /// hardware-keyboard input starts, and the bar stays up and
+            /// ours, so the next tap must put it away, not re-acquire.
+            @objc func keyboardDidHide(_ notification: Notification) {
+                softwareKeyboard.isVisible = isFirstResponder && keyboardEndFrameIsOnScreen(notification)
+            }
+
+            private func keyboardEndFrameIsOnScreen(_ notification: Notification) -> Bool {
+                #if os(visionOS)
+                    return false
+                #else
+                    guard let frame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect,
+                          let screen = window?.screen
+                    else { return false }
+                    // A fully hidden keyboard ends below the screen, touching
+                    // its bottom edge: `intersects` is false for that.
+                    return frame.intersects(screen.bounds)
+                #endif
             }
         #endif
 

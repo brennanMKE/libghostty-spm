@@ -17,15 +17,23 @@ private enum TerminalCallbacks {
         guard let userdata else { return }
         let controller = Unmanaged<TerminalController>.fromOpaque(userdata)
             .takeUnretainedValue()
-        terminalRunOnMain {
-            controller.handleWakeup()
+        // A wakeup on the main thread comes from inside a tick or a C call
+        // the main thread made; it ticks inline, as it always has.
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { controller.handleWakeup() }
+            return
+        }
+        guard controller.wakeupGate.claim() else { return }
+        DispatchQueue.main.async {
+            controller.wakeupGate.release()
+            MainActor.assumeIsolated { controller.handleWakeup() }
         }
     }
 
     static func action(
         appPtr: ghostty_app_t?,
         target: ghostty_target_s,
-        action: ghostty_action_s
+        action: ghostty_action_s,
     ) -> Bool {
         guard let appPtr else { return false }
         guard ghostty_app_userdata(appPtr) != nil else { return false }
@@ -41,18 +49,20 @@ private enum TerminalCallbacks {
             return false
         }
         return MainActor.assumeIsolated {
+            // Core falls back to its own opener for an open_url reported
+            // unhandled, so the bridge's answer goes back as the result.
+            // Both open_url emitters run on the main thread.
+            if action.tag == GHOSTTY_ACTION_OPEN_URL {
+                return bridge.handleOpenURL(action.action.open_url)
+            }
             bridge.handleAction(action)
-            // Core spawns /usr/bin/open for an open_url reported unhandled,
-            // so a host delegate that took the URL is reported as handling
-            // it. Both open_url emitters run on the main thread.
-            return action.tag == GHOSTTY_ACTION_OPEN_URL
-                && bridge.delegate is any TerminalSurfaceOpenURLDelegate
+            return false
         }
     }
 
     static func closeSurface(
         userdata: UnsafeMutableRawPointer?,
-        processAlive: Bool
+        processAlive: Bool,
     ) {
         guard let userdata else { return }
         let bridge = Unmanaged<TerminalCallbackBridge>
@@ -82,7 +92,7 @@ private enum TerminalCallbacks {
         clipboard: ghostty_clipboard_e,
         contents: UnsafePointer<ghostty_clipboard_content_s>?,
         contentsLen: Int,
-        confirm: Bool
+        confirm: Bool,
     ) {
         // The selection clipboard is advertised (`supports_selection_clipboard`)
         // so that `copy-on-select` writes there and not to the one pasteboard
@@ -96,7 +106,7 @@ private enum TerminalCallbacks {
 
         TerminalDebugLog.log(
             .input,
-            "clipboard write count=\(payloads.count) mimes=\(payloads.map(\.mime).joined(separator: ",")) confirm=\(confirm)"
+            "clipboard write count=\(payloads.count) mimes=\(payloads.map(\.mime).joined(separator: ",")) confirm=\(confirm)",
         )
 
         guard confirm else {
@@ -112,7 +122,7 @@ private enum TerminalCallbacks {
             bridge.handleClipboardConfirmation(contents: text, kind: .osc52Write) { allowed in
                 TerminalDebugLog.log(
                     .input,
-                    allowed ? "clipboard write allowed" : "clipboard write denied"
+                    allowed ? "clipboard write allowed" : "clipboard write denied",
                 )
                 guard allowed else { return }
                 setPasteboardString(payloads)
@@ -152,9 +162,9 @@ private enum TerminalCallbacks {
         userdata: UnsafeMutableRawPointer?,
         clipboard _: ghostty_clipboard_e,
         statePtr: UnsafeMutableRawPointer?,
-        mimes: UnsafePointer<UnsafePointer<CChar>?>?,
+        mimes: () -> [String],
         mimesLen: Int,
-        listAvailable: Bool
+        listAvailable: Bool,
     ) -> ghostty_clipboard_read_result_e {
         guard let userdata, let statePtr else { return GHOSTTY_CLIPBOARD_READ_UNSUPPORTED }
 
@@ -163,7 +173,7 @@ private enum TerminalCallbacks {
             .takeUnretainedValue()
         guard bridge.rawSurface != nil else { return GHOSTTY_CLIPBOARD_READ_UNSUPPORTED }
 
-        let requestedMimes = copyMimeList(mimes, count: mimesLen)
+        let requestedMimes = mimes()
         // A mode 5522 "list" request must not read any clipboard data — it
         // only wants the type listing.
         let wantsListOnly = mimesLen == 0 && listAvailable
@@ -177,6 +187,13 @@ private enum TerminalCallbacks {
             return GHOSTTY_CLIPBOARD_READ_UNSUPPORTED
         }
 
+        guard !wantsListOnly else {
+            let available = TerminalPasteboardContent.hasText() ? ["text/plain"] : []
+            TerminalDebugLog.log(.input, "clipboard paste list available=\(available)")
+            bridge.completeClipboardRead(statePtr: statePtr, contents: [], available: available)
+            return GHOSTTY_CLIPBOARD_READ_STARTED
+        }
+
         // Text and file URLs only, through the shared reader: a file copied
         // in Finder or Files pastes as its escaped path, not its display
         // name. This also serves a program's OSC 52 read, which must not
@@ -188,12 +205,6 @@ private enum TerminalCallbacks {
         let hasText = string.map { !$0.isEmpty } ?? false
         let available = listAvailable && hasText ? ["text/plain"] : []
 
-        guard !wantsListOnly else {
-            TerminalDebugLog.log(.input, "clipboard paste list available=\(available)")
-            bridge.completeClipboardRead(statePtr: statePtr, contents: [], available: available)
-            return GHOSTTY_CLIPBOARD_READ_STARTED
-        }
-
         guard let string, hasText else {
             TerminalDebugLog.log(.input, "clipboard paste read empty")
             return GHOSTTY_CLIPBOARD_READ_UNAVAILABLE
@@ -201,7 +212,7 @@ private enum TerminalCallbacks {
 
         TerminalDebugLog.log(
             .input,
-            "clipboard paste read bytes=\(string.utf8.count) lines=\(TerminalInputText.lineCount(in: string))"
+            "clipboard paste read bytes=\(string.utf8.count) lines=\(TerminalInputText.lineCount(in: string))",
         )
         let content = TerminalClipboardContent(mime: "text/plain", data: Data(string.utf8))
         bridge.completeClipboardRead(statePtr: statePtr, contents: [content], available: available)
@@ -218,7 +229,7 @@ private enum TerminalCallbacks {
         userdata: UnsafeMutableRawPointer?,
         confirm: UnsafePointer<ghostty_clipboard_confirm_s>?,
         statePtr: UnsafeMutableRawPointer?,
-        request: ghostty_clipboard_request_e
+        request: ghostty_clipboard_request_e,
     ) {
         guard let userdata, let confirm, let statePtr else { return }
 
@@ -239,7 +250,7 @@ private enum TerminalCallbacks {
         guard let kind = TerminalClipboardRequestKind(request) else {
             TerminalDebugLog.log(
                 .input,
-                "clipboard confirm denied: unrecognized request kind=\(request.rawValue)"
+                "clipboard confirm denied: unrecognized request kind=\(request.rawValue)",
             )
             // Round-tripped through a bit pattern, not captured directly:
             // a raw pointer captured as-is by this main-actor-crossing
@@ -256,7 +267,7 @@ private enum TerminalCallbacks {
 
         TerminalDebugLog.log(
             .input,
-            "clipboard paste confirm request=\(request.rawValue) bytes=\(text.utf8.count) lines=\(TerminalInputText.lineCount(in: text))"
+            "clipboard paste confirm request=\(request.rawValue) bytes=\(text.utf8.count) lines=\(TerminalInputText.lineCount(in: text))",
         )
 
         // Registered synchronously, before the hop to main: a surface
@@ -287,14 +298,16 @@ private func firstTextRepresentation(in contents: [TerminalClipboardContent]) ->
 
 private func copyClipboardContents(
     _ ptr: UnsafePointer<ghostty_clipboard_content_s>?,
-    count: Int
+    count: Int,
 ) -> [TerminalClipboardContent] {
     guard let ptr, count > 0 else { return [] }
     let buffer = UnsafeBufferPointer(start: ptr, count: count)
     return buffer.compactMap { item in
-        guard let mimePtr = item.mime else { return nil }
+        let mimePointer: UnsafePointer<CChar>? = item.mime
+        guard let mimePtr = mimePointer else { return nil }
         let mime = String(cString: mimePtr)
-        guard let dataPtr = item.data, item.len > 0 else {
+        let dataPointer: UnsafePointer<CChar>? = item.data
+        guard let dataPtr = dataPointer, item.len > 0 else {
             return TerminalClipboardContent(mime: mime, data: Data())
         }
         let data = Data(bytes: UnsafeRawPointer(dataPtr), count: item.len)
@@ -304,11 +317,42 @@ private func copyClipboardContents(
 
 private func copyMimeList(
     _ ptr: UnsafePointer<UnsafePointer<CChar>?>?,
-    count: Int
+    count: Int,
 ) -> [String] {
     guard let ptr, count > 0 else { return [] }
     let buffer = UnsafeBufferPointer(start: ptr, count: count)
     return buffer.compactMap { $0.map { String(cString: $0) } }
+}
+
+private func copyMimeList(
+    _ ptr: UnsafePointer<UnsafePointer<CChar>>?,
+    count: Int,
+) -> [String] {
+    guard let ptr, count > 0 else { return [] }
+    return UnsafeBufferPointer(start: ptr, count: count).map { String(cString: $0) }
+}
+
+private func allocateCString(_ value: String) -> UnsafeMutablePointer<CChar> {
+    let bytes = value.utf8CString
+    let pointer = UnsafeMutablePointer<CChar>.allocate(capacity: bytes.count)
+    for (index, byte) in bytes.enumerated() {
+        pointer.advanced(by: index).initialize(to: byte)
+    }
+    return pointer
+}
+
+private func withAvailableMimePointers<R>(
+    _ pointers: [UnsafePointer<CChar>],
+    _ body: (UnsafePointer<UnsafePointer<CChar>>?, Int) -> R,
+) -> R {
+    pointers.withUnsafeBufferPointer { body($0.baseAddress, $0.count) }
+}
+
+private func withAvailableMimePointers<R>(
+    _ pointers: [UnsafePointer<CChar>],
+    _ body: (UnsafePointer<UnsafePointer<CChar>?>?, Int) -> R,
+) -> R {
+    pointers.map(Optional.some).withUnsafeBufferPointer { body($0.baseAddress, $0.count) }
 }
 
 /// Builds a `ghostty_clipboard_complete_s` over freshly allocated,
@@ -321,24 +365,24 @@ func withClipboardCompletePayload<R>(
     available: [String],
     confirmed: Bool,
     remember: Bool,
-    _ body: (UnsafePointer<ghostty_clipboard_complete_s>) -> R
+    _ body: (UnsafePointer<ghostty_clipboard_complete_s>) -> R,
 ) -> R {
-    var mimeCStrings: [UnsafeMutablePointer<CChar>?] = []
+    var mimeCStrings: [UnsafeMutablePointer<CChar>] = []
     var dataBuffers: [UnsafeMutableRawPointer] = []
-    var availableCStrings: [UnsafeMutablePointer<CChar>?] = []
+    var availableCStrings: [UnsafeMutablePointer<CChar>] = []
     defer {
-        mimeCStrings.forEach { if let p = $0 { free(p) } }
-        dataBuffers.forEach { free($0) }
-        availableCStrings.forEach { if let p = $0 { free(p) } }
+        mimeCStrings.forEach { $0.deallocate() }
+        dataBuffers.forEach { $0.deallocate() }
+        availableCStrings.forEach { $0.deallocate() }
     }
 
     let cContents: [ghostty_clipboard_content_s] = contents.map { content in
-        let mimePtr = strdup(content.mime)
+        let mimePtr = allocateCString(content.mime)
         mimeCStrings.append(mimePtr)
         let byteCount = content.data.count
         let dataPtr = UnsafeMutableRawPointer.allocate(
             byteCount: max(byteCount, 1),
-            alignment: MemoryLayout<UInt8>.alignment
+            alignment: MemoryLayout<UInt8>.alignment,
         )
         if byteCount > 0 {
             content.data.withUnsafeBytes { raw in
@@ -349,46 +393,46 @@ func withClipboardCompletePayload<R>(
         }
         dataBuffers.append(dataPtr)
         return ghostty_clipboard_content_s(
-            mime: mimePtr.map { UnsafePointer($0) },
+            mime: UnsafePointer(mimePtr),
             data: dataPtr.assumingMemoryBound(to: CChar.self),
-            len: byteCount
+            len: byteCount,
         )
     }
 
-    availableCStrings = available.map { strdup($0) }
-    let availablePtrs: [UnsafePointer<CChar>?] = availableCStrings.map { $0.map { UnsafePointer($0) } }
+    availableCStrings = available.map(allocateCString)
+    let availablePtrs = availableCStrings.map { UnsafePointer($0) }
 
     return cContents.withUnsafeBufferPointer { contentsBuf in
-        availablePtrs.withUnsafeBufferPointer { availableBuf in
+        withAvailableMimePointers(availablePtrs) { availableBase, availableCount in
             var complete = ghostty_clipboard_complete_s(
                 contents: contentsBuf.baseAddress,
                 contents_len: contentsBuf.count,
-                available: availableBuf.baseAddress,
-                available_len: availableBuf.count,
+                available: availableBase,
+                available_len: availableCount,
                 confirmed: confirmed,
-                remember: remember
+                remember: remember,
             )
             return withUnsafePointer(to: &complete) { body($0) }
         }
     }
 }
 
-extension TerminalCallbackBridge {
+private extension TerminalCallbackBridge {
     /// Completes a clipboard read from `readClipboard` itself — always
     /// `confirmed: false`, since this callback is never told whether the
     /// request's type requires confirmation. libghostty diverts into
     /// `confirmReadClipboard` on its own when it does.
-    nonisolated fileprivate func completeClipboardRead(
+    nonisolated func completeClipboardRead(
         statePtr: UnsafeMutableRawPointer,
         contents: [TerminalClipboardContent],
-        available: [String]
+        available: [String],
     ) {
         guard let surface = rawSurface else { return }
         withClipboardCompletePayload(
             contents: contents,
             available: available,
             confirmed: false,
-            remember: false
+            remember: false,
         ) { complete in
             ghostty_surface_complete_clipboard_request(surface, complete, statePtr)
         }
@@ -402,14 +446,14 @@ func terminalControllerWakeupCallback(userdata: UnsafeMutableRawPointer?) {
 func terminalControllerActionCallback(
     appPtr: ghostty_app_t?,
     target: ghostty_target_s,
-    action: ghostty_action_s
+    action: ghostty_action_s,
 ) -> Bool {
     TerminalCallbacks.action(appPtr: appPtr, target: target, action: action)
 }
 
 func terminalControllerCloseSurfaceCallback(
     userdata: UnsafeMutableRawPointer?,
-    processAlive: Bool
+    processAlive: Bool,
 ) {
     TerminalCallbacks.closeSurface(userdata: userdata, processAlive: processAlive)
 }
@@ -419,14 +463,14 @@ func terminalControllerWriteClipboardCallback(
     clipboard: ghostty_clipboard_e,
     contents: UnsafePointer<ghostty_clipboard_content_s>?,
     contentsLen: Int,
-    confirm: Bool
+    confirm: Bool,
 ) {
     TerminalCallbacks.writeClipboard(
         userdata: userdata,
         clipboard: clipboard,
         contents: contents,
         contentsLen: contentsLen,
-        confirm: confirm
+        confirm: confirm,
     )
 }
 
@@ -436,15 +480,33 @@ func terminalControllerReadClipboardCallback(
     statePtr: UnsafeMutableRawPointer?,
     mimes: UnsafePointer<UnsafePointer<CChar>?>?,
     mimesLen: Int,
-    listAvailable: Bool
+    listAvailable: Bool,
 ) -> ghostty_clipboard_read_result_e {
     TerminalCallbacks.readClipboard(
         userdata: userdata,
         clipboard: clipboard,
         statePtr: statePtr,
-        mimes: mimes,
+        mimes: { copyMimeList(mimes, count: mimesLen) },
         mimesLen: mimesLen,
-        listAvailable: listAvailable
+        listAvailable: listAvailable,
+    )
+}
+
+func terminalControllerReadClipboardCallback(
+    userdata: UnsafeMutableRawPointer?,
+    clipboard: ghostty_clipboard_e,
+    statePtr: UnsafeMutableRawPointer,
+    mimes: UnsafePointer<UnsafePointer<CChar>>,
+    mimesLen: Int,
+    listAvailable: Bool,
+) -> ghostty_clipboard_read_result_e {
+    TerminalCallbacks.readClipboard(
+        userdata: userdata,
+        clipboard: clipboard,
+        statePtr: statePtr,
+        mimes: { copyMimeList(mimes, count: mimesLen) },
+        mimesLen: mimesLen,
+        listAvailable: listAvailable,
     )
 }
 
@@ -452,12 +514,12 @@ func terminalControllerConfirmReadClipboardCallback(
     userdata: UnsafeMutableRawPointer?,
     confirm: UnsafePointer<ghostty_clipboard_confirm_s>?,
     statePtr: UnsafeMutableRawPointer?,
-    request: ghostty_clipboard_request_e
+    request: ghostty_clipboard_request_e,
 ) {
     TerminalCallbacks.confirmReadClipboard(
         userdata: userdata,
         confirm: confirm,
         statePtr: statePtr,
-        request: request
+        request: request,
     )
 }

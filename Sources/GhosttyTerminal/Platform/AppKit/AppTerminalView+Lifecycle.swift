@@ -14,6 +14,10 @@
     }
 
     extension AppTerminalView {
+        /// Added once from `commonInit`. `.inVisibleRect` keeps it matched to
+        /// the visible rect, so `updateTrackingAreas` never has to rebuild it
+        /// — and must not sweep `trackingAreas`, which also holds areas a
+        /// host or subclass added.
         func setupTrackingArea() {
             let options: NSTrackingArea.Options = [
                 .mouseEnteredAndExited,
@@ -25,15 +29,9 @@
                 rect: bounds,
                 options: options,
                 owner: self,
-                userInfo: nil
+                userInfo: nil,
             )
             addTrackingArea(area)
-        }
-
-        override open func updateTrackingAreas() {
-            super.updateTrackingAreas()
-            trackingAreas.forEach { removeTrackingArea($0) }
-            setupTrackingArea()
         }
 
         override open var acceptsFirstResponder: Bool {
@@ -57,6 +55,14 @@
         override open func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             removeWindowObservers()
+            // A new window (or none) starts visible; its next occlusion
+            // change says otherwise.
+            core.setWindowVisible(true)
+            if window == nil {
+                cancelDirectTouchPan()
+                stopDirectTouchMomentum()
+                stopDirectTouchFrames()
+            }
             if window != nil {
                 // SwiftUI/AppKit can temporarily detach and reattach the terminal view while
                 // diffing the view hierarchy. Rebuilding on every reattach discards Ghostty's
@@ -68,20 +74,19 @@
                 }
                 updateMetalLayerMetrics()
                 updateColorScheme()
-                core.startDisplayLink()
                 core.requestImmediateTick()
 
                 NotificationCenter.default.addObserver(
                     self,
                     selector: #selector(windowDidBecomeKey),
                     name: NSWindow.didBecomeKeyNotification,
-                    object: window
+                    object: window,
                 )
                 NotificationCenter.default.addObserver(
                     self,
                     selector: #selector(windowDidResignKey),
                     name: NSWindow.didResignKeyNotification,
-                    object: window
+                    object: window,
                 )
                 // Cross-display rescue: AppKit posts didChangeScreen when the
                 // window's screen reference changes, even when the new screen
@@ -96,7 +101,28 @@
                     self,
                     selector: #selector(windowDidChangeScreen),
                     name: NSWindow.didChangeScreenNotification,
-                    object: window
+                    object: window,
+                )
+                // A display that is reconfigured or reconnected under the
+                // window (resolution change, a VM or remote display coming
+                // back) leaves the window on the same screen, so
+                // didChangeScreen stays silent; while it is away the window
+                // can report a 1x scale. This is the notification that
+                // says it is back.
+                NotificationCenter.default.addObserver(
+                    self,
+                    selector: #selector(screenParametersDidChange),
+                    name: NSApplication.didChangeScreenParametersNotification,
+                    object: nil,
+                )
+                // Minimizing, hiding the app (Cmd+H), and full cover all
+                // arrive as occlusion changes. Without this a hidden window
+                // with streaming output keeps drawing at display rate.
+                NotificationCenter.default.addObserver(
+                    self,
+                    selector: #selector(windowDidChangeOcclusionState),
+                    name: NSWindow.didChangeOcclusionStateNotification,
+                    object: window,
                 )
                 // Same runloop hop as `requestFocus`: attaching can happen
                 // mid SwiftUI update, where the first-responder dance must
@@ -111,9 +137,9 @@
             }
         }
 
-        // Window key state is not a first-responder change: reporting it
-        // through the focus bridge flips the host's FocusState, whose
-        // synchronizeFocus then resigns a view that is still first responder.
+        /// Window key state is not a first-responder change: reporting it
+        /// through the focus bridge flips the host's FocusState, whose
+        /// synchronizeFocus then resigns a view that is still first responder.
         @objc func windowDidBecomeKey(_: Notification) {
             let focused = window?.isKeyWindow == true
                 && window?.firstResponder === self
@@ -125,16 +151,53 @@
         }
 
         @objc func windowDidChangeScreen(_: Notification) {
-            // Defer one runloop tick so AppKit's layout pass and the
-            // window's new backingScaleFactor have both settled before we
-            // re-derive metrics. Calling synchronously can race with the
-            // layout pass and re-introduce the drift we're trying to fix.
+            refreshScreenMetrics()
+        }
+
+        @objc func screenParametersDidChange(_: Notification) {
+            refreshScreenMetrics()
+        }
+
+        /// Re-derives scale and size now, so the next frame already uses
+        /// the new screen's scale, then once more a runloop tick later:
+        /// AppKit's layout pass and the window's new backingScaleFactor may
+        /// settle only after the notification, and the second pass picks up
+        /// whatever the first one read too early.
+        func refreshScreenMetrics() {
+            syncScreenMetrics()
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                updateMetalLayerMetrics()
-                core.synchronizeMetrics()
-                core.requestImmediateTick()
+                self?.syncScreenMetrics()
             }
+        }
+
+        private func syncScreenMetrics() {
+            guard window != nil else { return }
+            updateMetalLayerMetrics()
+            core.synchronizeMetrics()
+            core.requestImmediateTick()
+        }
+
+        /// The window's scale while it is on a screen. A window whose
+        /// screen is momentarily gone (a display disconnecting or being
+        /// reconfigured) reports 1x; rendering at that scale for the gap
+        /// shows a blurry, oversized frame, so keep the scale the surface
+        /// already has until a screen is back.
+        func currentScaleFactor() -> Double {
+            if let window, window.screen != nil {
+                return Double(window.backingScaleFactor)
+            }
+            if let scale = core.syncedScale {
+                return scale
+            }
+            return Double(
+                window?.backingScaleFactor
+                    ?? NSScreen.main?.backingScaleFactor ?? 2.0,
+            )
+        }
+
+        @objc func windowDidChangeOcclusionState(_: Notification) {
+            guard let window else { return }
+            core.setWindowVisible(window.occlusionState.contains(.visible))
         }
 
         private func removeWindowObservers() {
@@ -144,17 +207,27 @@
             NotificationCenter.default.removeObserver(
                 self,
                 name: NSWindow.didBecomeKeyNotification,
-                object: nil
+                object: nil,
             )
             NotificationCenter.default.removeObserver(
                 self,
                 name: NSWindow.didResignKeyNotification,
-                object: nil
+                object: nil,
             )
             NotificationCenter.default.removeObserver(
                 self,
                 name: NSWindow.didChangeScreenNotification,
-                object: nil
+                object: nil,
+            )
+            NotificationCenter.default.removeObserver(
+                self,
+                name: NSApplication.didChangeScreenParametersNotification,
+                object: nil,
+            )
+            NotificationCenter.default.removeObserver(
+                self,
+                name: NSWindow.didChangeOcclusionStateNotification,
+                object: nil,
             )
         }
 
@@ -197,7 +270,7 @@
             if let metal = layer as? CAMetalLayer {
                 metal.drawableSize = CGSize(
                     width: bounds.width * scale,
-                    height: bounds.height * scale
+                    height: bounds.height * scale,
                 )
             }
             // Mirror to the cached ivar in case anything else still
@@ -205,7 +278,7 @@
             metalLayer?.contentsScale = scale
             metalLayer?.drawableSize = CGSize(
                 width: bounds.width * scale,
-                height: bounds.height * scale
+                height: bounds.height * scale,
             )
         }
 
@@ -234,7 +307,7 @@
                let viewState = delegate as? TerminalViewState,
                viewState.controller === controller
             {
-                viewState.adopt(terminalColorScheme: scheme)
+                viewState.adoptSoon(terminalColorScheme: scheme)
             } else {
                 controller?.setColorScheme(scheme)
             }

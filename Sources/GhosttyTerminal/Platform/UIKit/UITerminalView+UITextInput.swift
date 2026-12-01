@@ -63,7 +63,14 @@
         // MARK: - UIKeyInput
 
         open func insertText(_ text: String) {
-            #if !targetEnvironment(macCatalyst)
+            #if targetEnvironment(macCatalyst)
+                // The text input system may hand over a key's text with no
+                // press reported for it — on macOS 26 a letter or Delete
+                // arrives here that way, as Ctrl combos do everywhere (see
+                // `keyCommands`). A key went down all the same, and it ends
+                // the repeat of one still held, as a press would.
+                stopKeyRepeat()
+            #else
                 claimPendingInputMethodKeys()
             #endif
             // A lone, unmarked "\n"/"\r" is the software keyboard's Return —
@@ -75,13 +82,13 @@
             let route = TerminalSoftwareKeyCommitRouter.route(
                 text: text,
                 hasMarkedText: inputHandler.hasMarkedText,
-                hardwareKeyHandled: hardwareKeyboard.keyHandled
+                hardwareKeyHandled: hardwareKeyboard.keyHandled,
             )
 
             if route == .suppressHardwareDuplicate {
                 TerminalDebugLog.log(
                     .input,
-                    "insertText suppressed text=\(TerminalDebugLog.describe(text))"
+                    "insertText suppressed text=\(TerminalDebugLog.describe(text))",
                 )
                 hardwareKeyboard.keyHandled = false
                 return
@@ -92,7 +99,7 @@
                     let mods = stickyModifiers.consumeForNextKey()
                     TerminalDebugLog.log(
                         .input,
-                        "insertText semantic enter mods=0x\(String(mods.ghosttyMods.rawValue, radix: 16))"
+                        "insertText semantic enter mods=0x\(String(mods.ghosttyMods.rawValue, radix: 16))",
                     )
                     sendSyntheticKey(usage: 0x28, additionalMods: mods)
                 #else
@@ -117,37 +124,40 @@
         }
 
         #if targetEnvironment(macCatalyst)
-        /// Deliver Return exactly as a hardware keyboard would: one Enter key
-        /// event through the core's key encoder, so terminal modes (kitty
-        /// keyboard protocol included) keep deciding the bytes. iOS routes
-        /// semantic Enter through sendSyntheticKey (sticky modifiers apply);
-        /// Catalyst has no accessory bar, so this direct path remains.
-        private func sendReturnKey() {
-            let usage = UInt16(UIKeyboardHIDUsage.keyboardReturnOrEnter.rawValue)
+            /// Deliver Return exactly as a hardware keyboard would: one Enter key
+            /// event through the core's key encoder, so terminal modes (kitty
+            /// keyboard protocol included) keep deciding the bytes. iOS routes
+            /// semantic Enter through sendSyntheticKey (sticky modifiers apply);
+            /// Catalyst has no accessory bar, so this direct path remains.
+            private func sendReturnKey() {
+                let usage = UInt16(UIKeyboardHIDUsage.keyboardReturnOrEnter.rawValue)
 
-            var keyEvent = ghostty_input_key_s()
-            keyEvent.action = GHOSTTY_ACTION_PRESS
-            keyEvent.mods = ghostty_input_mods_e(rawValue: 0)
-            keyEvent.keycode = TerminalHardwareKeyRouter.appKitKeyCodeForUIKit(
-                usage: usage
-            )
-            keyEvent.composing = false
+                var keyEvent = ghostty_input_key_s()
+                keyEvent.action = GHOSTTY_ACTION_PRESS
+                keyEvent.mods = ghostty_input_mods_e(rawValue: 0)
+                keyEvent.keycode = TerminalHardwareKeyRouter.appKitKeyCodeForUIKit(
+                    usage: usage,
+                )
+                keyEvent.composing = false
 
-            let carriageReturn = "\r"
-            carriageReturn.withCString { ptr in
-                keyEvent.text = ptr
-                surface?.sendKeyEvent(keyEvent)
+                let carriageReturn = "\r"
+                carriageReturn.withCString { ptr in
+                    keyEvent.text = ptr
+                    sendInputKeyEvent(keyEvent)
+                }
+                // The matching release, so a kitty-protocol program with event
+                // reporting never sees Return held down.
+                keyEvent.action = GHOSTTY_ACTION_RELEASE
+                keyEvent.text = nil
+                sendInputKeyEvent(keyEvent)
             }
-            // The matching release, so a kitty-protocol program with event
-            // reporting never sees Return held down.
-            keyEvent.action = GHOSTTY_ACTION_RELEASE
-            keyEvent.text = nil
-            surface?.sendKeyEvent(keyEvent)
-        }
         #endif
 
         open func deleteBackward() {
-            #if !targetEnvironment(macCatalyst)
+            #if targetEnvironment(macCatalyst)
+                // A key went down, pressed or not; see `insertText`.
+                stopKeyRepeat()
+            #else
                 claimPendingInputMethodKeys()
             #endif
             if inputHandler.deleteBackwardInMarkedText() {
@@ -176,25 +186,25 @@
             keyEvent.action = GHOSTTY_ACTION_PRESS
             keyEvent.mods = ghostty_input_mods_e(rawValue: 0)
             keyEvent.keycode = TerminalHardwareKeyRouter.appKitKeyCodeForUIKit(
-                usage: usage
+                usage: usage,
             )
             keyEvent.composing = false
 
             let delete = "\u{7F}"
             delete.withCString { ptr in
                 keyEvent.text = ptr
-                surface?.sendKeyEvent(keyEvent)
+                sendInputKeyEvent(keyEvent)
             }
             keyEvent.action = GHOSTTY_ACTION_RELEASE
             keyEvent.text = nil
-            surface?.sendKeyEvent(keyEvent)
+            sendInputKeyEvent(keyEvent)
         }
 
         // MARK: - UITextInput Marked Text
 
         open func setMarkedText(
             _ markedText: String?,
-            selectedRange: NSRange
+            selectedRange: NSRange,
         ) {
             #if !targetEnvironment(macCatalyst)
                 claimPendingInputMethodKeys()
@@ -232,12 +242,12 @@
         }
 
         open var endOfDocument: UITextPosition {
-            TerminalTextPosition(inputHandler.documentLength)
+            TerminalTextPosition(inputHandler.document.length)
         }
 
         open func textRange(
             from fromPosition: UITextPosition,
-            to toPosition: UITextPosition
+            to toPosition: UITextPosition,
         ) -> UITextRange? {
             guard
                 let from = fromPosition as? TerminalTextPosition,
@@ -248,39 +258,43 @@
 
         open func position(
             from position: UITextPosition,
-            offset: Int
+            offset: Int,
         ) -> UITextPosition? {
             guard let pos = position as? TerminalTextPosition else { return nil }
             let newIndex = pos.index + offset
-            guard newIndex >= 0, newIndex <= inputHandler.documentLength else { return nil }
+            guard newIndex >= 0, newIndex <= inputHandler.document.length else { return nil }
             return TerminalTextPosition(newIndex)
         }
 
         open func position(
             from position: UITextPosition,
             in _: UITextLayoutDirection,
-            offset: Int
+            offset: Int,
         ) -> UITextPosition? {
             self.position(from: position, offset: offset)
         }
 
         open func compare(
             _ position: UITextPosition,
-            to other: UITextPosition
+            to other: UITextPosition,
         ) -> ComparisonResult {
             guard
                 let lhs = position as? TerminalTextPosition,
                 let rhs = other as? TerminalTextPosition
             else { return .orderedSame }
 
-            if lhs.index < rhs.index { return .orderedAscending }
-            if lhs.index > rhs.index { return .orderedDescending }
+            if lhs.index < rhs.index {
+                return .orderedAscending
+            }
+            if lhs.index > rhs.index {
+                return .orderedDescending
+            }
             return .orderedSame
         }
 
         open func offset(
             from: UITextPosition,
-            to toPosition: UITextPosition
+            to toPosition: UITextPosition,
         ) -> Int {
             guard
                 let f = from as? TerminalTextPosition,
@@ -346,7 +360,7 @@
         }
 
         open func selectionRects(
-            for _: UITextRange
+            for _: UITextRange,
         ) -> [UITextSelectionRect] {
             []
         }
@@ -357,7 +371,7 @@
 
         open func closestPosition(
             to point: CGPoint,
-            within _: UITextRange
+            within _: UITextRange,
         ) -> UITextPosition? {
             closestPosition(to: point)
         }
@@ -369,7 +383,7 @@
 
         open func position(
             within range: UITextRange,
-            farthestIn direction: UITextLayoutDirection
+            farthestIn direction: UITextLayoutDirection,
         ) -> UITextPosition? {
             switch direction {
             case .left, .up: return range.start
@@ -380,45 +394,48 @@
 
         open func characterRange(
             byExtending position: UITextPosition,
-            in _: UITextLayoutDirection
+            in _: UITextLayoutDirection,
         ) -> UITextRange? {
-            guard inputHandler.documentLength > 0,
+            let documentLength = inputHandler.document.length
+            guard documentLength > 0,
                   let position = position as? TerminalTextPosition
             else {
                 return TerminalTextRange(location: 0, length: 0)
             }
 
-            let location = min(max(position.index, 0), inputHandler.documentLength - 1)
+            let location = min(max(position.index, 0), documentLength - 1)
             return TerminalTextRange(location: location, length: 1)
         }
 
         open func baseWritingDirection(
             for _: UITextPosition,
-            in _: UITextStorageDirection
+            in _: UITextStorageDirection,
         ) -> NSWritingDirection {
             .leftToRight
         }
 
         open func setBaseWritingDirection(
             _: NSWritingDirection,
-            for _: UITextRange
+            for _: UITextRange,
         ) {}
 
+        /// The cursor cell's row. Ghostty's ime point y is the cell's bottom
+        /// edge, so the rect starts one cell height above it.
         private func imeRect() -> CGRect {
             guard let surface else { return .zero }
             let point = surface.imePoint()
             return CGRect(
                 x: point.x,
-                y: point.y,
+                y: point.y - point.height,
                 width: point.width,
-                height: point.height
+                height: point.height,
             )
         }
 
         private func markedTextRect() -> CGRect {
             let baseRect = imeRect()
             guard
-                inputHandler.documentLength > 0,
+                inputHandler.hasMarkedText,
                 let range = markedTextRange as? TerminalTextRange
             else {
                 return baseRect
@@ -434,16 +451,16 @@
         private func caretRectForPosition(_ position: UITextPosition) -> CGRect {
             let baseRect = imeRect()
             let cellWidth = compositionCellWidth(in: baseRect)
-            guard inputHandler.documentLength > 0 else {
+            guard inputHandler.hasMarkedText else {
                 let rect = CGRect(
                     x: baseRect.minX,
                     y: baseRect.minY,
                     width: cellWidth,
-                    height: baseRect.height
+                    height: baseRect.height,
                 )
                 TerminalDebugLog.log(
                     .ime,
-                    "caretRect empty position base=\(NSCoder.string(for: baseRect)) rect=\(NSCoder.string(for: rect))"
+                    "caretRect empty position base=\(NSCoder.string(for: baseRect)) rect=\(NSCoder.string(for: rect))",
                 )
                 return rect
             }
@@ -453,26 +470,26 @@
                     x: baseRect.maxX,
                     y: baseRect.minY,
                     width: cellWidth,
-                    height: baseRect.height
+                    height: baseRect.height,
                 )
                 TerminalDebugLog.log(
                     .ime,
-                    "caretRect fallback base=\(NSCoder.string(for: baseRect)) rect=\(NSCoder.string(for: rect))"
+                    "caretRect fallback base=\(NSCoder.string(for: baseRect)) rect=\(NSCoder.string(for: rect))",
                 )
                 return rect
             }
 
-            let clampedIndex = min(max(position.index, 0), inputHandler.documentLength)
+            let clampedIndex = inputHandler.document.markedOffset(of: position.index)
             let x = baseRect.minX + CGFloat(clampedIndex) * cellWidth
             let rect = CGRect(
                 x: x,
                 y: baseRect.minY,
                 width: cellWidth,
-                height: baseRect.height
+                height: baseRect.height,
             )
             TerminalDebugLog.log(
                 .ime,
-                "caretRect index=\(clampedIndex) base=\(NSCoder.string(for: baseRect)) cellWidth=\(String(format: "%.2f", cellWidth)) rect=\(NSCoder.string(for: rect))"
+                "caretRect index=\(clampedIndex) base=\(NSCoder.string(for: baseRect)) cellWidth=\(String(format: "%.2f", cellWidth)) rect=\(NSCoder.string(for: rect))",
             )
             return rect
         }
@@ -480,19 +497,19 @@
         private func rect(
             for range: TerminalTextRange,
             in baseRect: CGRect,
-            fallbackWidth: CGFloat
+            fallbackWidth: CGFloat,
         ) -> CGRect {
-            let documentLength = max(inputHandler.documentLength, 1)
             let cellWidth = compositionCellWidth(in: baseRect)
-            let location = min(max(range.location, 0), documentLength)
-            let length = max(range.length, 0)
-            let x = baseRect.minX + CGFloat(location) * cellWidth
-            let width = max(CGFloat(length) * cellWidth, fallbackWidth)
+            let markedRange = inputHandler.document.markedRange(
+                of: NSRange(location: range.location, length: range.length),
+            )
+            let x = baseRect.minX + CGFloat(markedRange.location) * cellWidth
+            let width = max(CGFloat(markedRange.length) * cellWidth, fallbackWidth)
             return CGRect(
                 x: x,
                 y: baseRect.minY,
                 width: width,
-                height: baseRect.height
+                height: baseRect.height,
             )
         }
 
@@ -509,17 +526,18 @@
 
         private func textIndex(for point: CGPoint) -> Int {
             let baseRect = imeRect()
-            guard inputHandler.documentLength > 0 else { return 0 }
+            let document = inputHandler.document
+            guard document.markedLength > 0 else { return document.position(ofMarkedOffset: 0) }
 
             let cellWidth = compositionCellWidth(in: baseRect)
-            guard cellWidth > 0 else { return 0 }
+            guard cellWidth > 0 else { return document.position(ofMarkedOffset: 0) }
 
             let relativeX = point.x - baseRect.minX
             let rawIndex = Int((relativeX / cellWidth).rounded(.down))
-            let index = min(max(rawIndex, 0), inputHandler.documentLength)
+            let index = document.position(ofMarkedOffset: rawIndex)
             TerminalDebugLog.log(
                 .ime,
-                "textIndex point=\(NSCoder.string(for: point)) base=\(NSCoder.string(for: baseRect)) cellWidth=\(String(format: "%.2f", cellWidth)) index=\(index)"
+                "textIndex point=\(NSCoder.string(for: point)) base=\(NSCoder.string(for: baseRect)) cellWidth=\(String(format: "%.2f", cellWidth)) index=\(index)",
             )
             return index
         }
