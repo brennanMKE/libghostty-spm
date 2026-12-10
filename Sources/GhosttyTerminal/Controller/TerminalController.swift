@@ -46,7 +46,8 @@ public final class TerminalController {
     public static let shared = TerminalController()
 
     static let defaultRenderedConfig = TerminalConfiguration.default.rendered
-    private static var runtimeInitialized = false
+    /// The result of libghostty's global init (`ghostty_init`), or `nil` before it has run.
+    public private(set) static var runtimeInitializationResult: Int32?
     // Ghostty retains the argv slice globally, even when its length is zero.
     private static let runtimeArguments: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?> = {
         let arguments = UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>.allocate(capacity: 1)
@@ -192,7 +193,7 @@ public final class TerminalController {
         theme: TerminalTheme = .default,
         terminalConfiguration: TerminalConfiguration = .init(),
     ) {
-        Self.initializeRuntimeIfNeeded()
+        Self.initializeRuntime()
 
         self.theme = theme
         self.terminalConfiguration = terminalConfiguration
@@ -359,12 +360,18 @@ public final class TerminalController {
         }
     }
 
-    private static func initializeRuntimeIfNeeded() {
-        guard !runtimeInitialized else { return }
-        runtimeInitialized = true
+    /// Runs libghostty's one-time global init (`ghostty_init`) and returns its result.
+    /// Idempotent: later calls return the first result. It sets process-wide locale and
+    /// environment state, so call it once at launch, before other threads use them.
+    @discardableResult
+    public static func initializeRuntime() -> Int32 {
+        if let result = runtimeInitializationResult { return result }
         GhosttyRuntimeResources.configureEnvironment()
         TerminalLocaleEnvironment.configureEnvironment()
-        ghostty_init(0, runtimeArguments)
+        let result = Int32(ghostty_init(0, runtimeArguments))
+        runtimeInitializationResult = result
+        TerminalDebugLog.log(.lifecycle, "ghostty_init result=\(result)")
+        return result
     }
 
     deinit {
