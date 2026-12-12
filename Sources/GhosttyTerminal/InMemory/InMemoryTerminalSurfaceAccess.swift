@@ -56,6 +56,11 @@ final class InMemoryTerminalSurfaceAccess: @unchecked Sendable {
     private static let drainBatchLimit = 64
     private var backlogObserver: BacklogObserver?
     private var isBacklogged = false
+    /// Where the bytes handed to a surface so far left its parser.
+    private var stringTracker = InMemoryTerminalStringTracker()
+    /// A new surface replaced one that stopped inside a control string:
+    /// the rest of that payload is dropped instead of printed.
+    private var skipsStringPayload = false
 
     struct BacklogObserver {
         let highWater: Int
@@ -81,6 +86,9 @@ final class InMemoryTerminalSurfaceAccess: @unchecked Sendable {
         self.surface = nil
         waitForActiveOperations(ticking: previous)
         self.surface = surface
+        if surface != nil, surface != previous, stringTracker.isInsideString {
+            skipsStringPayload = true
+        }
         // Drains scheduled while detached ran without consuming anything, so
         // give every waiting operation a drain of its own.
         if surface != nil {
@@ -292,18 +300,35 @@ final class InMemoryTerminalSurfaceAccess: @unchecked Sendable {
             return false
         }
         activeOperations += 1
+        let output: Data? = switch operation {
+        case let .write(data), let .replay(data): parserBound(data)
+        case .processExit: nil
+        }
         condition.unlock()
 
         defer { finishOperation() }
         switch operation {
-        case let .write(data):
-            write(surface, data)
-        case let .replay(data):
-            replay(surface, data)
+        case .write:
+            if let output, !output.isEmpty { write(surface, output) }
+        case .replay:
+            if let output, !output.isEmpty { replay(surface, output) }
         case let .processExit(exitCode, runtimeMilliseconds):
             processExit(surface, exitCode, runtimeMilliseconds)
         }
         return true
+    }
+
+    /// Called with the lock held: what of `data` goes to the surface, with
+    /// the string tracker moved past it.
+    private func parserBound(_ data: Data) -> Data {
+        var output = data
+        if skipsStringPayload {
+            let skipped = stringTracker.skipPayload(in: data)
+            if !stringTracker.isInsideString { skipsStringPayload = false }
+            output = Data(data.dropFirst(skipped))
+        }
+        stringTracker.consume(output)
+        return output
     }
 
     /// Called with the lock held; the caller runs the result after unlocking,
