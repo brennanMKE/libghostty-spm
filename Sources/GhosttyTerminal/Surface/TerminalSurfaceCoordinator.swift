@@ -274,6 +274,9 @@ final class TerminalSurfaceCoordinator {
         surface = newSurface
         surfaceSession = configuration.inMemorySession
         bridge.replaySession = configuration.inMemorySession
+        configuration.inMemorySession?.unseenAlertHandler = { [weak bridge] alerts in
+            bridge?.deliverUnseenAlerts(alerts)
+        }
         newSurface.setOcclusion(effectiveSurfaceVisible)
         // Wakeups must keep draining while the surface is merely occluded:
         // the app mailbox (titles, pwd, bell, child-exit) only empties in
@@ -719,6 +722,7 @@ final class TerminalSurfaceCoordinator {
         session?.clearSurface(ifMatches: surface?.rawValue)
         surfaceSession = nil
         bridge.replaySession = nil
+        session?.unseenAlertHandler = nil
         controller?.removeWakeupObserver(ObjectIdentifier(self))
         // Must run before rawSurface is cleared: a clipboard-read
         // confirmation still awaiting the host's answer must resolve to a

@@ -356,6 +356,106 @@ struct InMemoryTerminalSessionReplayAlertTests {
         #expect(!session.suppressesReplayedAlerts)
     }
 
+    @Test
+    func `unseen alerts are delivered at the release hop, after the replay's tick and before later writes`() {
+        let (session, events) = makeAlertSession()
+        recordUnseen(session, events)
+        session.setSurface(testSurface(0x260))
+
+        session.receiveReplay(Data("old\u{07}new\u{07}".utf8), unseenFrom: 4)
+        session.receive("after")
+        #expect(session.waitForPendingOutput())
+
+        let values = events.values
+        let replay = values.firstIndex(of: "replay:old\u{07}new\u{07}(true)")
+        let unseen = values.firstIndex(of: "unseen:bell")
+        let after = values.firstIndex(of: "write:after(false)")
+        #expect(replay != nil && unseen != nil && after != nil)
+        if let replay, let unseen, let after {
+            #expect(replay < unseen && unseen < after)
+            #expect(values[replay ..< unseen].contains("tick(true)"))
+        }
+        #expect(values.filter { $0.hasPrefix("unseen") } == ["unseen:bell"])
+    }
+
+    @Test
+    func `a replay with no unseen part delivers nothing`() {
+        let (session, events) = makeAlertSession()
+        recordUnseen(session, events)
+        session.setSurface(testSurface(0x270))
+
+        session.receiveReplay(Data("old\u{07}".utf8))
+        session.receiveReplay(Data("seen\u{07}".utf8), unseenFrom: 5)
+        #expect(session.waitForPendingOutput())
+
+        #expect(!events.values.contains { $0.hasPrefix("unseen") })
+    }
+
+    @Test
+    func `back-to-back unseen replays deliver one merged set`() {
+        let (session, events) = makeAlertSession()
+        recordUnseen(session, events)
+        session.setSurface(testSurface(0x280))
+
+        session.receiveReplay(Data("\u{07}\u{1B}]9;one\u{07}".utf8), unseenFrom: 0)
+        session.receiveReplay(Data("\u{1B}]9;two\u{07}\u{07}".utf8), unseenFrom: 0)
+        #expect(session.waitForPendingOutput())
+
+        #expect(events.values.filter { $0.hasPrefix("unseen") } == ["unseen:notification(two),bell"])
+    }
+
+    @Test
+    func `a discarded unseen replay delivers nothing`() {
+        let writeStarted = DispatchSemaphore(value: 0)
+        let gate = DispatchSemaphore(value: 0)
+        let (session, events) = makeAlertSession { text in
+            if text == "in flight" {
+                writeStarted.signal()
+                gate.wait()
+            }
+        }
+        recordUnseen(session, events)
+        session.setSurface(testSurface(0x290))
+
+        session.receive("in flight")
+        #expect(writeStarted.wait(timeout: .now() + 10) == .success)
+        session.receiveReplay(Data("new\u{07}".utf8), unseenFrom: 0)
+        session.discardPendingOutput()
+        gate.signal()
+        #expect(session.waitForPendingOutput())
+
+        #expect(!events.values.contains { $0.hasPrefix("unseen") })
+    }
+
+    @Test
+    func `an unseen offset past a skipped string payload is shifted`() {
+        let (session, events) = makeAlertSession()
+        recordUnseen(session, events)
+        session.setSurface(testSurface(0x2A0))
+        session.receive("\u{1B}]1337;File=inline=1:QUJD")
+        #expect(session.waitForPendingOutput())
+
+        session.setSurface(testSurface(0x2B0))
+        // "REVG\u{07}" ends the old payload and is dropped; the bell at
+        // index 6 is before the boundary, the notification after it.
+        session.receiveReplay(Data("REVG\u{07}a\u{07}b\u{1B}]9;new\u{07}".utf8), unseenFrom: 8)
+        #expect(session.waitForPendingOutput())
+
+        #expect(events.values.filter { $0.hasPrefix("unseen") } == ["unseen:notification(new)"])
+    }
+
+    private func recordUnseen(_ session: InMemoryTerminalSession, _ events: LockedValues<String>) {
+        session.unseenAlertHandler = { alerts in
+            let names = alerts.alerts.map { alert in
+                switch alert {
+                case .bell: "bell"
+                case let .notification(_, body): "notification(\(body))"
+                }
+            }
+            events.append("unseen:\(names.joined(separator: ","))")
+        }
+    }
+
     private func makeAlertSession(
         onWrite: @escaping @Sendable (String) -> Void = { _ in },
     ) -> (InMemoryTerminalSession, LockedValues<String>) {

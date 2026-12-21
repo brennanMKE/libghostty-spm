@@ -64,7 +64,7 @@ struct InMemoryTerminalPendingOperationsTests {
     func `a replay is counted apart and survives a trim`() {
         var queue = InMemoryTerminalPendingOperations()
         queue.append(.write(Data("0123".utf8)))
-        queue.append(.replay(Data("history".utf8)))
+        queue.append(.replay(Data("history".utf8), unseenFrom: nil))
         queue.appendCoalescing(Data("45".utf8))
 
         #expect(queue.count == 3)
@@ -89,7 +89,7 @@ struct InMemoryTerminalPendingOperationsTests {
         #expect(text(queue.popFirst()) == "0123")
         queue.append(.write(Data("45".utf8)))
         queue.append(.processExit(exitCode: 3, runtimeMilliseconds: 0))
-        queue.append(.replay(Data("history".utf8)))
+        queue.append(.replay(Data("history".utf8), unseenFrom: nil))
         queue.append(.write(Data("6".utf8)))
 
         #expect(queue.removeAllOutput() == 10)
@@ -125,7 +125,7 @@ struct InMemoryTerminalPendingOperationsTests {
         switch operation {
         case let .write(data)?:
             String(decoding: data, as: UTF8.self)
-        case let .replay(data)?:
+        case let .replay(data, _)?:
             "replay:" + String(decoding: data, as: UTF8.self)
         case let .processExit(exitCode, _)?:
             "exit:\(exitCode)"

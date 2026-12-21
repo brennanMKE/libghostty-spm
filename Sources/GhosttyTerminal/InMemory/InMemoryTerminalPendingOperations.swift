@@ -10,8 +10,9 @@ struct InMemoryTerminalPendingOperations {
     enum Operation {
         case write(Data)
         /// Reconstructed history: handed to the surface through the entry
-        /// that parses it without answering its queries.
-        case replay(Data)
+        /// that parses it without answering its queries. Bytes from
+        /// `unseenFrom` on are output the viewer never saw.
+        case replay(Data, unseenFrom: Int?)
         case processExit(exitCode: UInt32, runtimeMilliseconds: UInt64)
     }
 
@@ -43,7 +44,7 @@ struct InMemoryTerminalPendingOperations {
     mutating func append(_ operation: Operation) {
         switch operation {
         case let .write(data): writeByteCount += data.count
-        case let .replay(data): replayByteCount += data.count
+        case let .replay(data, _): replayByteCount += data.count
         case .processExit: break
         }
         appendedSequence += 1
@@ -85,7 +86,7 @@ struct InMemoryTerminalPendingOperations {
             count -= 1
             switch entry.operation {
             case let .write(data): writeByteCount -= data.count
-            case let .replay(data): replayByteCount -= data.count
+            case let .replay(data, _): replayByteCount -= data.count
             case .processExit: break
             }
             retiredSequence = max(retiredSequence, entry.sequence)
@@ -128,7 +129,7 @@ struct InMemoryTerminalPendingOperations {
         for index in head ..< storage.count {
             guard let entry = storage[index] else { continue }
             switch entry.operation {
-            case let .write(data), let .replay(data):
+            case let .write(data), let .replay(data, _):
                 dropped += data.count
                 storage[index] = nil
                 count -= 1
