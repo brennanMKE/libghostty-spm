@@ -25,6 +25,34 @@ final class TerminalCallbackBridge {
     /// Bells and desktop notifications parsed from this session's replays
     /// are dropped instead of reaching the delegate.
     weak var replaySession: InMemoryTerminalSession?
+
+    /// Alerts found in the part of a replay the viewer never saw: they reach
+    /// the delegate exactly as a live bell or notification does.
+    func deliverUnseenAlerts(_ alerts: InMemoryTerminalUnseenAlerts) {
+        for alert in alerts.alerts {
+            switch alert {
+            case .bell:
+                TerminalDebugLog.log(.actions, "callback unseen replay alert bell")
+                ringBell()
+            case let .notification(title, body):
+                TerminalDebugLog.log(
+                    .actions,
+                    "callback unseen replay alert notification title=\(TerminalDebugLog.describe(title)) body=\(TerminalDebugLog.describe(body))",
+                )
+                requestDesktopNotification(title: title, body: body)
+            }
+        }
+    }
+
+    private func ringBell() {
+        (delegate as? any TerminalSurfaceBellDelegate)?
+            .terminalDidRingBell()
+    }
+
+    private func requestDesktopNotification(title: String, body: String) {
+        (delegate as? any TerminalSurfaceDesktopNotificationDelegate)?
+            .terminalDidRequestDesktopNotification(title: title, body: body)
+    }
     /// Raw surface pointer for use in C callbacks (e.g. clipboard).
     nonisolated(unsafe) var rawSurface: ghostty_surface_t?
     var scrollbar: TerminalScrollbar?
@@ -72,8 +100,7 @@ final class TerminalCallbackBridge {
                 return
             }
             TerminalDebugLog.log(.actions, "callback action=ring_bell")
-            (delegate as? any TerminalSurfaceBellDelegate)?
-                .terminalDidRingBell()
+            ringBell()
 
         case GHOSTTY_ACTION_RENDER:
             TerminalDebugLog.log(.render, "callback action=render")
@@ -143,8 +170,7 @@ final class TerminalCallbackBridge {
                 .actions,
                 "callback action=desktop_notification title=\(TerminalDebugLog.describe(title)) body=\(TerminalDebugLog.describe(body))",
             )
-            (delegate as? any TerminalSurfaceDesktopNotificationDelegate)?
-                .terminalDidRequestDesktopNotification(title: title, body: body)
+            requestDesktopNotification(title: title, body: body)
 
         case GHOSTTY_ACTION_OPEN_URL:
             handleOpenURL(action.action.open_url)

@@ -69,6 +69,14 @@ final class InMemoryTerminalSurfaceAccess: @unchecked Sendable {
     private var suppressesAlerts = false
     /// The queue is paused until the main thread ticks and moves the gate.
     private var owedHop: AlertHop?
+    /// Alerts scanned from the unseen part of replays parsed under the
+    /// current gate, delivered at its release.
+    private var pendingUnseenAlerts = InMemoryTerminalUnseenAlerts()
+    /// Receives the alerts of a replay's unseen part on the main thread,
+    /// after the replay's own alerts were ticked out and dropped and before
+    /// any live output queued behind it is parsed. Set and read on the main
+    /// thread only. With no handler at delivery time the alerts are dropped.
+    @MainActor var unseenAlertHandler: (@MainActor (InMemoryTerminalUnseenAlerts) -> Void)?
 
     private enum AlertHop {
         case suppress
@@ -166,9 +174,11 @@ final class InMemoryTerminalSurfaceAccess: @unchecked Sendable {
     /// keeps its place among the live writes. Never coalesced into a write
     /// and never trimmed: with no surface attached it waits whole for the
     /// next one.
-    func enqueueReplay(_ data: Data) {
+    /// Bytes from `unseenFrom` on are output the viewer never saw: their
+    /// bells and notifications are scanned and delivered at the release.
+    func enqueueReplay(_ data: Data, unseenFrom: Int? = nil) {
         condition.lock()
-        operations.append(.replay(data))
+        operations.append(.replay(data, unseenFrom: unseenFrom))
         if surface != nil {
             scheduleDrain()
         }
@@ -347,8 +357,17 @@ final class InMemoryTerminalSurfaceAccess: @unchecked Sendable {
             return false
         }
         activeOperations += 1
+        var unseenStart: Int?
         let output: Data? = switch operation {
-        case let .write(data), let .replay(data): parserBound(data)
+        case let .write(data): parserBound(data)
+        case let .replay(data, unseenFrom):
+            {
+                let bound = parserBound(data)
+                if let unseenFrom {
+                    unseenStart = max(0, unseenFrom - (data.count - bound.count))
+                }
+                return bound
+            }()
         case .processExit: nil
         }
         condition.unlock()
@@ -358,7 +377,17 @@ final class InMemoryTerminalSurfaceAccess: @unchecked Sendable {
         case .write:
             if let output, !output.isEmpty { write(surface, output) }
         case .replay:
-            if let output, !output.isEmpty { replay(surface, output) }
+            if let output, !output.isEmpty {
+                replay(surface, output)
+                if let unseenStart {
+                    let found = InMemoryTerminalAlertScanner.alerts(in: output, from: unseenStart)
+                    if !found.isEmpty {
+                        condition.lock()
+                        pendingUnseenAlerts.merge(found)
+                        condition.unlock()
+                    }
+                }
+            }
         case let .processExit(exitCode, runtimeMilliseconds):
             processExit(surface, exitCode, runtimeMilliseconds)
         }
@@ -389,12 +418,37 @@ final class InMemoryTerminalSurfaceAccess: @unchecked Sendable {
             return
         }
         suppressesAlerts = hop == .suppress
+        var unseen = InMemoryTerminalUnseenAlerts()
+        if hop == .release {
+            swap(&unseen, &pendingUnseenAlerts)
+        }
+        if !unseen.isEmpty {
+            // Delivered while the queue is still paused, so they come ahead
+            // of anything parsed from the output queued behind the replay.
+            condition.unlock()
+            deliverUnseenAlerts(unseen)
+            condition.lock()
+            guard owedHop == hop else {
+                condition.unlock()
+                return
+            }
+        }
         owedHop = nil
         condition.broadcast()
         if surface != nil {
             scheduleDrain()
         }
         condition.unlock()
+    }
+
+    private func deliverUnseenAlerts(_ alerts: InMemoryTerminalUnseenAlerts) {
+        MainActor.assumeIsolated {
+            guard let unseenAlertHandler else {
+                TerminalDebugLog.log(.actions, "unseen replay alerts dropped: no handler")
+                return
+            }
+            unseenAlertHandler(alerts)
+        }
     }
 
     /// Called with the lock held: what of `data` goes to the surface, with

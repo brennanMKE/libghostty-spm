@@ -53,6 +53,35 @@ struct InMemoryTerminalSessionReplayAlertSurfaceTests {
         #expect(recorder.notifications == ["live"])
     }
 
+    @Test(.timeLimit(.minutes(1)))
+    func `unseen alerts ring after a seen alert in the same replay`() async {
+        let (harness, recorder) = await makeHarness()
+        defer { harness.tearDown() }
+
+        let seen = "\u{07}\u{1B}]9;old\u{07}"
+        let data = Data((seen + "\u{1B}]9;new\u{07}\u{07}").utf8)
+        harness.session.receiveReplay(data, unseenFrom: seen.utf8.count)
+        harness.session.waitForPendingOutput()
+        harness.coordinator.controller?.tick()
+
+        #expect(recorder.bells == 1)
+        #expect(recorder.notifications == ["new"])
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func `a replay with nothing unseen stays quiet`() async {
+        let (harness, recorder) = await makeHarness()
+        defer { harness.tearDown() }
+
+        let data = Data("\u{07}\u{1B}]9;old\u{07}\u{1B}]9;new\u{07}\u{07}".utf8)
+        harness.session.receiveReplay(data, unseenFrom: data.count)
+        harness.session.waitForPendingOutput()
+        harness.coordinator.controller?.tick()
+
+        #expect(recorder.bells == 0)
+        #expect(recorder.notifications.isEmpty)
+    }
+
     private func makeHarness() async -> (GhosttySurfaceHarness, AlertRecorder) {
         let harness = await GhosttySurfaceHarness.make()
         let recorder = AlertRecorder()

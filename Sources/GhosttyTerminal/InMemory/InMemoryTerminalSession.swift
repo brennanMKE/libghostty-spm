@@ -228,6 +228,33 @@ public final class InMemoryTerminalSession: @unchecked Sendable {
         )
     }
 
+    /// Like ``receiveReplay(_:)``, but the bytes from `offset` on are output
+    /// the viewer never saw (produced while it was away). Their bells and
+    /// desktop notifications are reported once the replay is parsed, after
+    /// the replay's other alerts are dropped, collapsed to at most one bell
+    /// and the last notification, in the order they last occurred. They go
+    /// to the surface's delegate like a live alert. An `offset` at or past
+    /// the end behaves as ``receiveReplay(_:)``; a negative one counts as 0.
+    public func receiveReplay(_ data: Data, unseenFrom offset: Int) {
+        guard !data.isEmpty else { return }
+        let unseen = max(0, offset)
+        guard unseen < data.count else {
+            receiveReplay(data)
+            return
+        }
+        surfaceAccess.enqueueReplay(data, unseenFrom: unseen)
+        TerminalDebugLog.log(
+            .output,
+            "terminal <- host replay bytes=\(data.count) unseenFrom=\(unseen)",
+        )
+    }
+
+    /// Receives the alerts of a replay's unseen part, on the main thread.
+    @MainActor var unseenAlertHandler: (@MainActor (InMemoryTerminalUnseenAlerts) -> Void)? {
+        get { surfaceAccess.unseenAlertHandler }
+        set { surfaceAccess.unseenAlertHandler = newValue }
+    }
+
     /// Drops every byte passed to ``receive(_:)`` or ``receiveReplay(_:)``
     /// that the terminal has not started parsing, and returns how many.
     ///
