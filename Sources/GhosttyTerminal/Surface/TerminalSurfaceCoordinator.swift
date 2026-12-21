@@ -273,6 +273,7 @@ final class TerminalSurfaceCoordinator {
         let newSurface = TerminalSurface(rawSurface)
         surface = newSurface
         surfaceSession = configuration.inMemorySession
+        bridge.replaySession = configuration.inMemorySession
         newSurface.setOcclusion(effectiveSurfaceVisible)
         // Wakeups must keep draining while the surface is merely occluded:
         // the app mailbox (titles, pwd, bell, child-exit) only empties in
@@ -717,6 +718,7 @@ final class TerminalSurfaceCoordinator {
         defer { withExtendedLifetime(session) {} }
         session?.clearSurface(ifMatches: surface?.rawValue)
         surfaceSession = nil
+        bridge.replaySession = nil
         controller?.removeWakeupObserver(ObjectIdentifier(self))
         // Must run before rawSurface is cleared: a clipboard-read
         // confirmation still awaiting the host's answer must resolve to a

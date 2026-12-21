@@ -61,6 +61,19 @@ final class InMemoryTerminalSurfaceAccess: @unchecked Sendable {
     /// A new surface replaced one that stopped inside a control string:
     /// the rest of that payload is dropped instead of printed.
     private var skipsStringPayload = false
+    /// Bells and desktop notifications are dropped while this is set: the
+    /// output queue parses replayed history only with it raised. It moves
+    /// only on the main thread right after a tick, with the queue paused, so
+    /// every alert a parse pushed into ghostty's mailbox is delivered under
+    /// the gate that parse ran with.
+    private var suppressesAlerts = false
+    /// The queue is paused until the main thread ticks and moves the gate.
+    private var owedHop: AlertHop?
+
+    private enum AlertHop {
+        case suppress
+        case release
+    }
 
     struct BacklogObserver {
         let highWater: Int
@@ -115,6 +128,13 @@ final class InMemoryTerminalSurfaceAccess: @unchecked Sendable {
         waitForActiveOperations(ticking: expectedSurface)
         condition.unlock()
         return true
+    }
+
+    /// True while replayed bytes may be parsed or their alerts delivered.
+    var alertsSuppressed: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return suppressesAlerts
     }
 
     var currentSurface: ghostty_surface_t? {
@@ -231,9 +251,18 @@ final class InMemoryTerminalSurfaceAccess: @unchecked Sendable {
         condition.unlock()
         while true {
             waitForOutputQueueBarrier()
+            if Thread.isMainThread {
+                performOwedHop()
+            } else {
+                condition.lock()
+                while owedHop != nil {
+                    condition.wait()
+                }
+                condition.unlock()
+            }
             condition.lock()
             let attached = surface != nil
-            let done = operations.retiredSequence >= target
+            let done = operations.retiredSequence >= target && owedHop == nil
             let empty = operations.isEmpty
             condition.unlock()
             if !attached {
@@ -251,6 +280,7 @@ final class InMemoryTerminalSurfaceAccess: @unchecked Sendable {
             outputQueue.async { drained.signal() }
             while drained.wait(timeout: .now() + Self.mainThreadPollInterval) == .timedOut {
                 tickCurrentSurface()
+                performOwedHop()
             }
         } else {
             outputQueue.sync {}
@@ -285,7 +315,7 @@ final class InMemoryTerminalSurfaceAccess: @unchecked Sendable {
         }
         condition.lock()
         isDrainScheduled = false
-        if surface != nil, !operations.isEmpty {
+        if surface != nil, owedHop == nil, !operations.isEmpty || suppressesAlerts {
             scheduleDrain()
         }
         condition.unlock()
@@ -294,7 +324,24 @@ final class InMemoryTerminalSurfaceAccess: @unchecked Sendable {
     /// False once nothing is left to hand over, with the drain unscheduled.
     private func drainOne() -> Bool {
         condition.lock()
-        guard let surface, let operation = operations.popFirst() else {
+        guard let surface, owedHop == nil else {
+            isDrainScheduled = false
+            condition.unlock()
+            return false
+        }
+        let wantsSuppressed: Bool = if case .replay = operations.first { true } else { false }
+        if operations.isEmpty, !suppressesAlerts {
+            isDrainScheduled = false
+            condition.unlock()
+            return false
+        }
+        if wantsSuppressed != suppressesAlerts {
+            oweHop(wantsSuppressed ? .suppress : .release)
+            isDrainScheduled = false
+            condition.unlock()
+            return false
+        }
+        guard let operation = operations.popFirst() else {
             isDrainScheduled = false
             condition.unlock()
             return false
@@ -316,6 +363,38 @@ final class InMemoryTerminalSurfaceAccess: @unchecked Sendable {
             processExit(surface, exitCode, runtimeMilliseconds)
         }
         return true
+    }
+
+    /// Called with the lock held. The queue stays paused until the main
+    /// thread has ticked: the tick hands over every alert parsed so far
+    /// under the current gate, and only then does the gate move.
+    private func oweHop(_ hop: AlertHop) {
+        owedHop = hop
+        DispatchQueue.main.async { [self] in performOwedHop() }
+    }
+
+    /// Main thread only. Runs at most once per owed hop: both the queued
+    /// main-thread block and a main-thread `waitForPendingOutput` call it.
+    private func performOwedHop() {
+        condition.lock()
+        guard let hop = owedHop else {
+            condition.unlock()
+            return
+        }
+        condition.unlock()
+        tickCurrentSurface()
+        condition.lock()
+        guard owedHop == hop else {
+            condition.unlock()
+            return
+        }
+        suppressesAlerts = hop == .suppress
+        owedHop = nil
+        condition.broadcast()
+        if surface != nil {
+            scheduleDrain()
+        }
+        condition.unlock()
     }
 
     /// Called with the lock held: what of `data` goes to the surface, with

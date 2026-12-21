@@ -256,3 +256,135 @@ private final class LockedValues<Value: Sendable>: @unchecked Sendable {
         lock.unlock()
     }
 }
+
+/// Bells and desktop notifications in a replay rang when the output was
+/// live. The gate that drops them is raised before a replay is parsed and
+/// lowered after the tick that delivers what it raised, each on the main
+/// thread right after a tick, so live output on either side is never gated.
+@MainActor
+struct InMemoryTerminalSessionReplayAlertTests {
+    @Test
+    func `a replay is parsed with alerts suppressed and the writes around it are not`() {
+        let (session, events) = makeAlertSession()
+        session.setSurface(testSurface(0x210))
+
+        session.receive("before")
+        session.receiveReplay(Data("history".utf8))
+        session.receive("after")
+        #expect(session.waitForPendingOutput())
+
+        let values = events.values
+        #expect(values.filter { !$0.hasPrefix("tick") } == [
+            "write:before(false)", "replay:history(true)", "write:after(false)",
+        ])
+        let replay = values.firstIndex(of: "replay:history(true)") ?? 0
+        let after = values.firstIndex(of: "write:after(false)") ?? 0
+        #expect(values[..<replay].contains("tick(false)"))
+        #expect(values[replay ..< after].contains("tick(true)"))
+        #expect(!session.suppressesReplayedAlerts)
+    }
+
+    @Test
+    func `back-to-back replays share one suppression`() {
+        let (session, events) = makeAlertSession()
+        session.setSurface(testSurface(0x220))
+
+        session.receiveReplay(Data("one".utf8))
+        session.receiveReplay(Data("two".utf8))
+        session.receive("live")
+        #expect(session.waitForPendingOutput())
+
+        let values = events.values
+        #expect(values.filter { !$0.hasPrefix("tick") } == [
+            "replay:one(true)", "replay:two(true)", "write:live(false)",
+        ])
+        let one = values.firstIndex(of: "replay:one(true)") ?? 0
+        let two = values.firstIndex(of: "replay:two(true)") ?? 0
+        #expect(!values[one ..< two].contains("tick(false)"))
+        #expect(!session.suppressesReplayedAlerts)
+    }
+
+    @Test
+    func `alerts are released when the replay is the last thing queued`() {
+        let (session, events) = makeAlertSession()
+        session.setSurface(testSurface(0x230))
+
+        session.receiveReplay(Data("history".utf8))
+        #expect(session.waitForPendingOutput())
+
+        #expect(events.values.filter { !$0.hasPrefix("tick") } == ["replay:history(true)"])
+        #expect(events.values.last == "tick(true)")
+        #expect(!session.suppressesReplayedAlerts)
+    }
+
+    @Test
+    func `a replay discarded before it is parsed leaves alerts on`() {
+        let writeStarted = DispatchSemaphore(value: 0)
+        let gate = DispatchSemaphore(value: 0)
+        let (session, events) = makeAlertSession { text in
+            if text == "in flight" {
+                writeStarted.signal()
+                gate.wait()
+            }
+        }
+        session.setSurface(testSurface(0x240))
+
+        session.receive("in flight")
+        #expect(writeStarted.wait(timeout: .now() + 10) == .success)
+        session.receiveReplay(Data("stale".utf8))
+        session.discardPendingOutput()
+        gate.signal()
+        #expect(session.waitForPendingOutput())
+
+        #expect(!events.values.contains { $0.hasPrefix("replay") })
+        #expect(!session.suppressesReplayedAlerts)
+    }
+
+    @Test
+    func `a replay waiting for a surface is suppressed once a surface parses it`() {
+        let (session, events) = makeAlertSession()
+
+        session.receiveReplay(Data("history".utf8))
+        #expect(!session.waitForPendingOutput())
+        #expect(events.values.isEmpty)
+        #expect(!session.suppressesReplayedAlerts)
+
+        session.setSurface(testSurface(0x250))
+        #expect(session.waitForPendingOutput())
+
+        #expect(events.values.contains("replay:history(true)"))
+        #expect(!session.suppressesReplayedAlerts)
+    }
+
+    private func makeAlertSession(
+        onWrite: @escaping @Sendable (String) -> Void = { _ in },
+    ) -> (InMemoryTerminalSession, LockedValues<String>) {
+        let events = LockedValues<String>()
+        let box = SessionBox()
+        let session = InMemoryTerminalSession(
+            write: { _ in },
+            resize: { _ in },
+            surfaceWrite: { _, data in
+                let text = String(decoding: data, as: UTF8.self)
+                events.append("write:\(text)(\(box.suppressed))")
+                onWrite(text)
+            },
+            surfaceReplay: { _, data in
+                events.append("replay:\(String(decoding: data, as: UTF8.self))(\(box.suppressed))")
+            },
+            tick: { _ in
+                events.append("tick(\(box.suppressed))")
+            },
+        )
+        box.session = session
+        return (session, events)
+    }
+}
+
+private final class SessionBox: @unchecked Sendable {
+    weak var session: InMemoryTerminalSession?
+
+    var suppressed: Bool {
+        session?.suppressesReplayedAlerts ?? false
+    }
+}

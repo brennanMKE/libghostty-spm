@@ -210,6 +210,15 @@ public final class InMemoryTerminalSession: @unchecked Sendable {
     /// like any other output, and is exempt from the 1 MiB cap that bounds
     /// live output there: cutting the front off a reconstruction leaves a
     /// state that never existed.
+    ///
+    /// Bells and desktop notifications raised while replay bytes are parsed
+    /// are dropped too: they rang when the output was live. Live output
+    /// queued after a replay waits until the replay's alerts are gone, so
+    /// its own bells still ring.
+    var suppressesReplayedAlerts: Bool {
+        surfaceAccess.alertsSuppressed
+    }
+
     public func receiveReplay(_ data: Data) {
         guard !data.isEmpty else { return }
         surfaceAccess.enqueueReplay(data)
@@ -405,6 +414,9 @@ public final class InMemoryTerminalSession: @unchecked Sendable {
     ///
     /// Safe on the main thread: parsing fills ghostty's app mailbox, which only the main
     /// thread drains, so a main-thread caller ticks the app while it waits.
+    ///
+    /// Done also means the replay alert gate has settled for everything queued before
+    /// the call: alerts a replay raised have been ticked out and dropped.
     @discardableResult
     public func waitForPendingOutput() -> Bool {
         surfaceAccess.waitForPendingOutput()

@@ -66,6 +66,16 @@ struct InMemoryTerminalPendingOperations {
         writeByteCount += data.count
     }
 
+    /// The oldest queued operation, left in place.
+    var first: Operation? {
+        var index = head
+        while index < storage.count {
+            if let entry = storage[index] { return entry.operation }
+            index += 1
+        }
+        return nil
+    }
+
     mutating func popFirst() -> Operation? {
         while head < storage.count {
             let entry = storage[head]

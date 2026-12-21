@@ -22,6 +22,9 @@ struct TerminalLinkProbe {
 @MainActor
 final class TerminalCallbackBridge {
     weak var delegate: (any TerminalSurfaceViewDelegate)?
+    /// Bells and desktop notifications parsed from this session's replays
+    /// are dropped instead of reaching the delegate.
+    weak var replaySession: InMemoryTerminalSession?
     /// Raw surface pointer for use in C callbacks (e.g. clipboard).
     nonisolated(unsafe) var rawSurface: ghostty_surface_t?
     var scrollbar: TerminalScrollbar?
@@ -64,6 +67,10 @@ final class TerminalCallbackBridge {
             onCellSizeChange?(cellSize.width, cellSize.height)
 
         case GHOSTTY_ACTION_RING_BELL:
+            if replaySession?.suppressesReplayedAlerts == true {
+                TerminalDebugLog.log(.actions, "callback action=ring_bell dropped: replay")
+                return
+            }
             TerminalDebugLog.log(.actions, "callback action=ring_bell")
             (delegate as? any TerminalSurfaceBellDelegate)?
                 .terminalDidRingBell()
@@ -123,6 +130,10 @@ final class TerminalCallbackBridge {
                 )
 
         case GHOSTTY_ACTION_DESKTOP_NOTIFICATION:
+            if replaySession?.suppressesReplayedAlerts == true {
+                TerminalDebugLog.log(.actions, "callback action=desktop_notification dropped: replay")
+                return
+            }
             let payload = action.action.desktop_notification
             let titlePointer: UnsafePointer<CChar>? = payload.title
             let bodyPointer: UnsafePointer<CChar>? = payload.body
