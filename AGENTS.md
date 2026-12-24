@@ -402,7 +402,8 @@ Where this lives today, in `Platform/UIKit`:
   can ask (see Clipboard Confirmation) before an unsafe paste lands.
   `canPerformAction` gates it on `TerminalPasteboardContent.hasContent()`.
 
-`readClipboard` reads through `TerminalPasteboardContent.text()` on both
+`readClipboard` asks `TerminalController.clipboardReader` (see Clipboard
+Reads); the default reads through `TerminalPasteboardContent.text()` on both
 platforms, and both apply upstream's `getOpinionatedStringContents` rule
 (`text(string:urls:)`, shared and unit-tested in
 `TerminalPasteboardContentTests`): URLs first — a file URL as its
@@ -867,7 +868,7 @@ Ghostty asks the host before a protected clipboard operation: an OSC 52 read
 write is denied silently and a paste the user started is allowed. A host that
 wants programs to read the clipboard, or a say on unsafe pastes, sets it and
 presents the request. The request is a `TerminalClipboardConfirmationRequest`
-(`contents`, `kind: TerminalClipboardRequestKind` — `.paste`, `.osc52Read`,
+(`contents` — empty for `.osc52Read`, whose text is read only once allowed —, `kind: TerminalClipboardRequestKind` — `.paste`, `.osc52Read`,
 `.osc52Write`) answered once with `respond(allow:)`; dropping it unanswered
 denies. `TerminalCallbackBridge.handleClipboardConfirmation` denies outright
 when the delegate does not adopt the protocol. The C side is the
@@ -875,6 +876,37 @@ when the delegate does not adopt the protocol. The C side is the
 → `TerminalCallbacks.confirmReadClipboard`) for reads and pastes, and the
 write-clipboard callback for `.osc52Write`; tests in
 `Tests/GhosttyKitTest/Clipboard/TerminalClipboardConfirmationTests.swift`.
+
+### Clipboard Reads
+
+A clipboard can hold a promise that another app, or another Mac, keeps late or
+never, and `NSPasteboard` then blocks whoever asks. So on AppKit no read runs
+on the main thread: `readClipboard` registers the request, returns
+`GHOSTTY_CLIPBOARD_READ_STARTED`, and completes it when the text comes.
+libghostty heap-allocates the request (`apprt/embedded.zig`,
+`clipboardRequest`) and keeps it until `complete` or `deny`.
+
+- **The host decides before a program's read.** The callback isn't told the
+  request's type, but program requests arrive only inside `ghostty_app_tick`
+  (`TerminalTickScope`: every tick goes through it). Such a read is completed
+  at once with nothing and `confirmed: false`; with `clipboard-read = ask`
+  libghostty turns that into `confirmReadClipboard`, and only an allowed
+  request reads. The clipboard isn't touched before that, not even its types.
+  Two reads skip this, because libghostty would answer them with the nothing:
+  `clipboard-read = allow`, and the one behind a paste event of mode 5522.
+- **Exactly one answer** (`PendingClipboardRequest`): the text, the refusal,
+  `clipboardReadLimit` (15 s) or the surface's teardown. The token is matched
+  by identity, not only by address, since a freed request's address is reused.
+- **`TerminalPasteboardReader`** runs one read at a time on its own queue and
+  never asks for types meanwhile: `NSPasteboard` isn't safe on two threads. A
+  host that reads the pasteboard itself sets `clipboardReader`, so that one
+  reader does all of it.
+- **Keys can overtake a paste binding on AppKit:** `paste(_:)` returns before
+  the text is there, and a key pressed meanwhile arrives first. A host that
+  must keep the order reads the clipboard itself and holds the keys.
+- UIKit still reads where it is asked, on the main thread.
+
+Tests: `Tests/GhosttyKitTest/Clipboard/TerminalClipboardReadTests.swift`.
 
 ### Opening Links
 

@@ -79,6 +79,8 @@ public enum TerminalClipboardRequestKind: Sendable {
 /// unanswered request cancels it.
 @MainActor
 public final class TerminalClipboardConfirmationRequest {
+    /// The text in question. Empty for ``TerminalClipboardRequestKind/osc52Read``:
+    /// the clipboard is read only once the host has allowed it.
     public let contents: String
     public let kind: TerminalClipboardRequestKind
 

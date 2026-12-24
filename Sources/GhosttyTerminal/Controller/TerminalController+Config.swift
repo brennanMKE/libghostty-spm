@@ -270,6 +270,12 @@ extension TerminalController {
             configuredFontSize = fontSize
         }
 
+        let clipboardReadKey = "clipboard-read"
+        var clipboardRead: UnsafePointer<CChar>?
+        allowsClipboardReads = ghostty_config_get(
+            prepared.rawValue, &clipboardRead, clipboardReadKey, UInt(clipboardReadKey.utf8.count),
+        ) && clipboardRead.map { String(cString: $0) } == "allow"
+
         for onChange in configObservers.values {
             onChange()
         }

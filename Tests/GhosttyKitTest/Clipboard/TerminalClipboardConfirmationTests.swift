@@ -96,6 +96,23 @@ struct TerminalClipboardRequestBookkeepingTests {
         #expect(bridge.testHooks_clipboardAnswerCount == 1)
     }
 
+    /// libghostty reuses the address of a request it has freed.
+    @Test
+    func `a late answer never reaches the next request at the same address`() {
+        let bridge = TerminalCallbackBridge()
+        let statePtr = makeStatePtr()
+        defer { statePtr.deallocate() }
+
+        let first = bridge.registerPendingClipboardRequest(statePtr)
+        first.resolve(false, contents: [], available: [])
+        let second = bridge.registerPendingClipboardRequest(statePtr)
+        first.resolve(true, contents: [], available: [])
+        #expect(bridge.testHooks_clipboardAnswerCount == 1)
+
+        second.resolve(false, contents: [], available: [])
+        #expect(bridge.testHooks_clipboardAnswerCount == 2)
+    }
+
     @Test
     func `concurrent resolve and denyAll race never answers twice`() async {
         let bridge = TerminalCallbackBridge()
