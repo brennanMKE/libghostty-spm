@@ -18,7 +18,7 @@ struct InMemoryTerminalPendingOperations {
 
     private struct Entry {
         var operation: Operation
-        /// The newest append this entry holds; a coalesced write holds several.
+        /// The oldest append this entry holds; a coalesced write holds several.
         var sequence: Int
     }
 
@@ -35,7 +35,12 @@ struct InMemoryTerminalPendingOperations {
     /// Numbers every append, so a waiter can tell when everything appended
     /// before it has left the queue — handed over or trimmed away.
     private(set) var appendedSequence = 0
-    private(set) var retiredSequence = 0
+
+    /// Every append up to this one has left the queue. An entry that a trim
+    /// or a discard spares holds back what was dropped from behind it.
+    var retiredSequence: Int {
+        firstEntry.map { $0.sequence - 1 } ?? appendedSequence
+    }
 
     var isEmpty: Bool {
         count == 0
@@ -56,22 +61,28 @@ struct InMemoryTerminalPendingOperations {
     /// stays one entry. The slot is cleared first so the append is in place.
     mutating func appendCoalescing(_ data: Data) {
         let last = storage.count - 1
-        guard last >= head, case var .write(merged)? = storage[last]?.operation else {
+        guard last >= head, let sequence = storage[last]?.sequence,
+              case var .write(merged)? = storage[last]?.operation
+        else {
             append(.write(data))
             return
         }
         storage[last] = nil
         merged.append(data)
         appendedSequence += 1
-        storage[last] = Entry(operation: .write(merged), sequence: appendedSequence)
+        storage[last] = Entry(operation: .write(merged), sequence: sequence)
         writeByteCount += data.count
     }
 
     /// The oldest queued operation, left in place.
     var first: Operation? {
+        firstEntry?.operation
+    }
+
+    private var firstEntry: Entry? {
         var index = head
         while index < storage.count {
-            if let entry = storage[index] { return entry.operation }
+            if let entry = storage[index] { return entry }
             index += 1
         }
         return nil
@@ -89,7 +100,6 @@ struct InMemoryTerminalPendingOperations {
             case let .replay(data, _): replayByteCount -= data.count
             case .processExit: break
             }
-            retiredSequence = max(retiredSequence, entry.sequence)
             compact()
             return entry.operation
         }
@@ -113,7 +123,6 @@ struct InMemoryTerminalPendingOperations {
             writeByteCount -= dropped
             if dropped == data.count {
                 count -= 1
-                retiredSequence = max(retiredSequence, entry.sequence)
             } else {
                 data.removeFirst(dropped)
                 storage[index] = Entry(operation: .write(Data(data)), sequence: entry.sequence)
@@ -133,7 +142,6 @@ struct InMemoryTerminalPendingOperations {
                 dropped += data.count
                 storage[index] = nil
                 count -= 1
-                retiredSequence = max(retiredSequence, entry.sequence)
             case .processExit:
                 break
             }

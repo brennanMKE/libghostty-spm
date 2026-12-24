@@ -97,8 +97,9 @@ struct InMemoryTerminalPendingOperationsTests {
         #expect(queue.count == 1)
         #expect(queue.writeByteCount == 0)
         #expect(queue.replayByteCount == 0)
-        #expect(queue.retiredSequence == queue.appendedSequence)
+        #expect(queue.retiredSequence == 2)
         #expect(text(queue.popFirst()) == "exit:3")
+        #expect(queue.retiredSequence == queue.appendedSequence)
         #expect(queue.isEmpty)
 
         queue.appendCoalescing(Data("7".utf8))
@@ -106,19 +107,46 @@ struct InMemoryTerminalPendingOperationsTests {
     }
 
     /// `waitForPendingOutput()` waits for `retiredSequence` to reach what
-    /// was appended. Popping the exit that survived a discard must not move
-    /// it back below the output dropped from behind that exit, or the wait
-    /// never ends.
+    /// was appended. An exit that survives a discard still waits for its
+    /// turn; once it is popped, the output dropped from behind it counts too,
+    /// or the wait never ends.
     @Test
-    func `popping a surviving exit does not un-retire the output dropped behind it`() {
+    func `a surviving exit holds back the output dropped behind it until it is popped`() {
         var queue = InMemoryTerminalPendingOperations()
         queue.append(.processExit(exitCode: 0, runtimeMilliseconds: 0))
         queue.append(.write(Data("after exit".utf8)))
 
         #expect(queue.removeAllOutput() == 10)
-        #expect(queue.retiredSequence == queue.appendedSequence)
+        #expect(queue.retiredSequence == 0)
         #expect(text(queue.popFirst()) == "exit:0")
         #expect(queue.retiredSequence == queue.appendedSequence)
+    }
+
+    @Test
+    func `a trim of newer writes leaves an older replay unretired`() {
+        var queue = InMemoryTerminalPendingOperations()
+        queue.append(.replay(Data("history".utf8), unseenFrom: nil))
+        queue.append(.write(Data("live".utf8)))
+
+        queue.trimWrites(toLimit: 0)
+
+        #expect(queue.retiredSequence == 0)
+        #expect(text(queue.popFirst()) == "replay:history")
+        #expect(queue.retiredSequence == queue.appendedSequence)
+    }
+
+    /// The entry holds bytes of both appends, so neither has left before it.
+    @Test
+    func `a coalesced write is retired as a whole`() {
+        var queue = InMemoryTerminalPendingOperations()
+        queue.append(.write(Data("a".utf8)))
+        queue.append(.write(Data("b".utf8)))
+        queue.appendCoalescing(Data("c".utf8))
+
+        #expect(text(queue.popFirst()) == "a")
+        #expect(queue.retiredSequence == 1)
+        #expect(text(queue.popFirst()) == "bc")
+        #expect(queue.retiredSequence == 3)
     }
 
     private func text(_ operation: InMemoryTerminalPendingOperations.Operation?) -> String? {
