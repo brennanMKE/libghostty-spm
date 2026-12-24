@@ -127,6 +127,27 @@ public final class TerminalController {
     /// neither does. No surface exists before the first config loads.
     var configuredFontSize: Float = 0
 
+    // MARK: - Clipboard Reads
+
+    /// Where pastes and programs' clipboard reads get their text: the system
+    /// pasteboard, unless the host has a reader of its own.
+    public var clipboardReader: any TerminalClipboardReader = TerminalPasteboardReader.general
+
+    /// How long a read may take before its request is denied, so that the
+    /// program isn't left waiting. Whatever comes later is dropped.
+    static let clipboardReadLimit: TimeInterval = 15
+
+    /// Runs its argument once ``clipboardReadLimit`` has passed. A test seam.
+    var afterClipboardReadLimit: (@escaping @MainActor () -> Void) -> Void = { action in
+        DispatchQueue.main.asyncAfter(deadline: .now() + TerminalController.clipboardReadLimit) {
+            MainActor.assumeIsolated { action() }
+        }
+    }
+
+    /// The effective config's `clipboard-read` is `allow`: libghostty hands a
+    /// program the clipboard without asking the host.
+    var allowsClipboardReads = false
+
     // MARK: - Public Accessors
 
     public var currentConfigSource: ConfigSource {
@@ -343,7 +364,7 @@ public final class TerminalController {
 
     public func tick() {
         guard let app else { return }
-        ghostty_app_tick(app)
+        TerminalTickScope.tick(app)
     }
 
     func handleWakeup() {

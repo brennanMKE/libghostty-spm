@@ -152,12 +152,14 @@ private enum TerminalCallbacks {
     /// Reads the system pasteboard on behalf of a clipboard-read request
     /// (a keybound paste, an OSC 52 read, or a Kitty clipboard read). This
     /// callback only reports facts about the pasteboard — whether the read
-    /// started, found nothing to serve, or can't be served at all.
+    /// started, found nothing to serve, or can't be served at all. A started
+    /// read is answered later: the text can be a promise that takes any time,
+    /// and libghostty keeps the request until it is completed or denied.
     /// libghostty decides on its own, from the request's *type* (which this
     /// callback is never told), whether the result additionally needs the
     /// host's permission; when it does, it calls back through
     /// `confirmReadClipboard` before anything reaches the requesting
-    /// program.
+    /// program. A program's read is put to it before the clipboard is read.
     static func readClipboard(
         userdata: UnsafeMutableRawPointer?,
         clipboard _: ghostty_clipboard_e,
@@ -173,6 +175,9 @@ private enum TerminalCallbacks {
             .takeUnretainedValue()
         guard bridge.rawSurface != nil else { return GHOSTTY_CLIPBOARD_READ_UNSUPPORTED }
 
+        // libghostty calls this on the thread that ticks it or sends it a key.
+        guard Thread.isMainThread else { return GHOSTTY_CLIPBOARD_READ_UNSUPPORTED }
+
         let requestedMimes = mimes()
         // A mode 5522 "list" request must not read any clipboard data — it
         // only wants the type listing.
@@ -183,41 +188,71 @@ private enum TerminalCallbacks {
             && !requestedMimes.isEmpty
             && !requestedMimes.contains(where: isTextLikeMime)
         if wantsUnsupportedMime {
-            TerminalDebugLog.log(.input, "clipboard paste read unsupported mimes=\(requestedMimes)")
+            TerminalDebugLog.log(.input, "clipboard read unsupported mimes=\(requestedMimes)")
             return GHOSTTY_CLIPBOARD_READ_UNSUPPORTED
         }
 
-        guard !wantsListOnly else {
-            let available = TerminalPasteboardContent.hasText() ? ["text/plain"] : []
-            TerminalDebugLog.log(.input, "clipboard paste list available=\(available)")
-            bridge.completeClipboardRead(statePtr: statePtr, contents: [], available: available)
+        // Round-tripped through a bit pattern: Swift 6 doesn't let a raw
+        // pointer into the main-actor closure.
+        let stateAddress = UInt(bitPattern: statePtr)
+        return MainActor.assumeIsolated {
+            guard let statePtr = UnsafeMutableRawPointer(bitPattern: stateAddress),
+                  let controller = controller(of: bridge)
+            else { return GHOSTTY_CLIPBOARD_READ_UNSUPPORTED }
+            let isProgramRequest = TerminalTickScope.isProgramRequest
+
+            guard !wantsListOnly else {
+                let available = controller.clipboardReader.hasText ? ["text/plain"] : []
+                TerminalDebugLog.log(.input, "clipboard list available=\(available)")
+                bridge.didListForPaste = !isProgramRequest
+                bridge.completeClipboardRead(statePtr: statePtr, contents: [], available: available)
+                return GHOSTTY_CLIPBOARD_READ_STARTED
+            }
+
+            if isProgramRequest {
+                let isPaste = bridge.didListForPaste
+                bridge.didListForPaste = false
+                // Completed with nothing, a read that needs the host's
+                // permission comes back through `confirmReadClipboard`, and
+                // the clipboard isn't touched before the host has allowed it.
+                // `allow` needs no permission, and neither does the read
+                // behind a paste event, which carries libghostty's one-time
+                // password: both would be answered with the nothing.
+                if !controller.allowsClipboardReads, !isPaste {
+                    TerminalDebugLog.log(.input, "clipboard read by a program: asking first")
+                    bridge.completeClipboardRead(statePtr: statePtr, contents: [], available: [])
+                    return GHOSTTY_CLIPBOARD_READ_STARTED
+                }
+            }
+
+            guard controller.clipboardReader.hasText else {
+                TerminalDebugLog.log(.input, "clipboard read empty")
+                return GHOSTTY_CLIPBOARD_READ_UNAVAILABLE
+            }
+
+            // Text and file URLs only, through the shared reader: a file
+            // copied in Finder or Files pastes as its escaped path, not its
+            // display name. This also serves a program's OSC 52 read, which
+            // must not write files as a side effect; a host paste that finds
+            // image or document data materialises it itself
+            // (`UITerminalView.pasteFromPasteboard`).
+            let request = bridge.registerPendingClipboardRequest(statePtr)
+            bridge.readClipboard(for: request, controller: controller) { request, text in
+                request.complete(
+                    contents: [TerminalClipboardContent(mime: "text/plain", data: Data(text.utf8))],
+                    available: listAvailable ? ["text/plain"] : [],
+                )
+            }
             return GHOSTTY_CLIPBOARD_READ_STARTED
         }
+    }
 
-        // Text and file URLs only, through the shared reader: a file copied
-        // in Finder or Files pastes as its escaped path, not its display
-        // name. This also serves a program's OSC 52 read, which must not
-        // write files as a side effect; a host paste that finds image or
-        // document data materialises it itself
-        // (`UITerminalView.pasteFromPasteboard`).
-        let string = TerminalPasteboardContent.text()
-
-        let hasText = string.map { !$0.isEmpty } ?? false
-        let available = listAvailable && hasText ? ["text/plain"] : []
-
-        guard let string, hasText else {
-            TerminalDebugLog.log(.input, "clipboard paste read empty")
-            return GHOSTTY_CLIPBOARD_READ_UNAVAILABLE
-        }
-
-        TerminalDebugLog.log(
-            .input,
-            "clipboard paste read bytes=\(string.utf8.count) lines=\(TerminalInputText.lineCount(in: string))",
-        )
-        let content = TerminalClipboardContent(mime: "text/plain", data: Data(string.utf8))
-        bridge.completeClipboardRead(statePtr: statePtr, contents: [content], available: available)
-        TerminalDebugLog.log(.input, "clipboard paste complete")
-        return GHOSTTY_CLIPBOARD_READ_STARTED
+    @MainActor
+    private static func controller(of bridge: TerminalCallbackBridge) -> TerminalController? {
+        guard let surface = bridge.rawSurface,
+              let userdata = ghostty_app_userdata(ghostty_surface_app(surface))
+        else { return nil }
+        return Unmanaged<TerminalController>.fromOpaque(userdata).takeUnretainedValue()
     }
 
     /// libghostty determined the pending read needs the host's explicit
@@ -277,7 +312,17 @@ private enum TerminalCallbacks {
 
         terminalRunOnMain {
             bridge.handleClipboardConfirmation(contents: text, kind: kind) { allowed in
-                token.resolve(allowed, contents: contents, available: available)
+                guard allowed, kind == .osc52Read, contents.isEmpty, let controller = controller(of: bridge) else {
+                    token.resolve(allowed, contents: contents, available: available)
+                    return
+                }
+                bridge.readClipboard(for: token, controller: controller) { request, text in
+                    request.resolve(
+                        true,
+                        contents: [TerminalClipboardContent(mime: "text/plain", data: Data(text.utf8))],
+                        available: [],
+                    )
+                }
             }
         }
     }

@@ -155,7 +155,8 @@ reading the clipboard through OSC 52, writing it when `clipboard-write = ask`,
 or a paste that paste protection flagged — through
 `TerminalViewState.onClipboardConfirmationRequest` (a delegate adopts
 `TerminalSurfaceClipboardConfirmationDelegate`); the host presents the request
-and answers `respond(allow:)`. While the hook is `nil`, a program's read or
+and answers `respond(allow:)`. A program's read reaches the clipboard only once
+it is allowed, so that request's `contents` are empty. While the hook is `nil`, a program's read or
 write is denied silently and a paste the user started is allowed. A drop goes
 through paste protection too, and `pasteWithProtection(text:)` gives a host's
 own untrusted text the same check; `paste(text:)` sends without asking.

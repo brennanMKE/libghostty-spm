@@ -368,8 +368,8 @@ final class TerminalCallbackBridge {
     /// ``denyAllPendingClipboardRequests()``.
     private nonisolated(unsafe) var pendingClipboardRequests: [Int: PendingClipboardRequest] = [:]
 
-    /// Registers a newly received confirm request and returns the token the
-    /// caller resolves once the host answers.
+    /// Registers a request that is answered later — by the host, by a
+    /// clipboard read or by its limit — and returns the token that answers it.
     nonisolated func registerPendingClipboardRequest(_ statePtr: UnsafeMutableRawPointer) -> PendingClipboardRequest {
         let token = PendingClipboardRequest(statePtr: statePtr, bridge: self)
         pendingClipboardRequestsLock.lock()
@@ -378,19 +378,61 @@ final class TerminalCallbackBridge {
         return token
     }
 
-    /// Atomically removes and returns the pending request for `statePtr`, if
-    /// it is still outstanding. Whichever caller receives the non-nil result
+    /// Atomically removes the pending request, and says whether it was still
+    /// outstanding. Whichever caller gets `true`
     /// is the *only* one allowed to answer it — this is what makes "exactly
     /// one of complete/deny fires" hold even when
     /// ``PendingClipboardRequest/resolve(_:contents:available:)`` and
     /// ``denyAllPendingClipboardRequests()`` race for the same request: the
     /// loser finds nothing left to take and no-ops.
-    fileprivate nonisolated func takePendingClipboardRequest(
-        _ statePtr: UnsafeMutableRawPointer,
-    ) -> PendingClipboardRequest? {
+    ///
+    /// Compared by identity: libghostty frees an answered request, and the
+    /// next one can get the same address. A late answer to the first must not
+    /// reach the second, which the host may not have allowed.
+    fileprivate nonisolated func takePendingClipboardRequest(_ request: PendingClipboardRequest) -> Bool {
         pendingClipboardRequestsLock.lock()
         defer { pendingClipboardRequestsLock.unlock() }
-        return pendingClipboardRequests.removeValue(forKey: Int(bitPattern: statePtr))
+        let key = Int(bitPattern: request.statePtr)
+        guard pendingClipboardRequests[key] === request else { return false }
+        pendingClipboardRequests[key] = nil
+        return true
+    }
+
+    fileprivate nonisolated func isPending(_ request: PendingClipboardRequest) -> Bool {
+        pendingClipboardRequestsLock.lock()
+        defer { pendingClipboardRequestsLock.unlock() }
+        return pendingClipboardRequests[Int(bitPattern: request.statePtr)] === request
+    }
+
+    /// A paste was answered with the clipboard's types alone (mode 5522), and
+    /// the program's next read is part of that paste.
+    var didListForPaste = false
+
+    /// Reads the clipboard and hands `request` to `answer` with the text, on
+    /// the main thread. No text by the controller's limit, or none at all,
+    /// denies it. An answer after either, or after the surface has gone,
+    /// finds the request taken and does nothing.
+    func readClipboard(
+        for request: PendingClipboardRequest,
+        controller: TerminalController,
+        answer: @escaping @MainActor @Sendable (PendingClipboardRequest, String) -> Void,
+    ) {
+        guard isPending(request) else { return }
+        controller.afterClipboardReadLimit { request.resolve(false, contents: [], available: []) }
+        controller.clipboardReader.readText { text in
+            terminalRunOnMain {
+                guard let text, !text.isEmpty else {
+                    TerminalDebugLog.log(.input, "clipboard read empty")
+                    request.resolve(false, contents: [], available: [])
+                    return
+                }
+                TerminalDebugLog.log(
+                    .input,
+                    "clipboard read bytes=\(text.utf8.count) lines=\(TerminalInputText.lineCount(in: text))",
+                )
+                answer(request, text)
+            }
+        }
     }
 
     /// Denies every clipboard-read confirmation still waiting on the host's
@@ -439,6 +481,7 @@ final class TerminalCallbackBridge {
     fileprivate nonisolated func finishClipboardRequest(
         _ statePtr: UnsafeMutableRawPointer,
         allowed: Bool,
+        confirmed: Bool = true,
         contents: [TerminalClipboardContent],
         available: [String],
     ) {
@@ -462,16 +505,16 @@ final class TerminalCallbackBridge {
         withClipboardCompletePayload(
             contents: contents,
             available: available,
-            confirmed: true,
+            confirmed: confirmed,
             remember: false,
         ) { complete in
             ghostty_surface_complete_clipboard_request(surface, complete, statePtr)
         }
-        TerminalDebugLog.log(.input, "clipboard confirm allowed")
+        TerminalDebugLog.log(.input, "clipboard request completed confirmed=\(confirmed)")
     }
 }
 
-/// Tracks one clipboard-read confirmation from request to answer. Resolves
+/// Tracks one clipboard read from request to answer. Resolves
 /// at most once: a second `resolve`/`forceDeny` call (e.g. the host answers
 /// after the wrapper already denied at teardown) is a documented no-op, not
 /// a double free of libghostty's request state. "At most once" is enforced
@@ -487,7 +530,7 @@ final class TerminalCallbackBridge {
 /// callback thread can be captured by the main-actor-isolated closure that
 /// answers it later.
 final class PendingClipboardRequest: @unchecked Sendable {
-    private let statePtr: UnsafeMutableRawPointer
+    fileprivate let statePtr: UnsafeMutableRawPointer
     private weak var bridge: TerminalCallbackBridge?
 
     fileprivate init(statePtr: UnsafeMutableRawPointer, bridge: TerminalCallbackBridge) {
@@ -498,8 +541,16 @@ final class PendingClipboardRequest: @unchecked Sendable {
     /// Answers the request with the host's decision. Intended to be used as
     /// the completion passed to a ``TerminalClipboardConfirmationRequest``.
     func resolve(_ allowed: Bool, contents: [TerminalClipboardContent], available: [String]) {
-        guard let bridge, bridge.takePendingClipboardRequest(statePtr) != nil else { return }
+        guard let bridge, bridge.takePendingClipboardRequest(self) else { return }
         bridge.finishClipboardRequest(statePtr, allowed: allowed, contents: contents, available: available)
+    }
+
+    /// Hands the contents over without a decision of the host. libghostty
+    /// may still want one, and then asks through `confirmReadClipboard` with
+    /// the same pointer inside this call: that is a new token.
+    func complete(contents: [TerminalClipboardContent], available: [String]) {
+        guard let bridge, bridge.takePendingClipboardRequest(self) else { return }
+        bridge.finishClipboardRequest(statePtr, allowed: true, confirmed: false, contents: contents, available: available)
     }
 
     /// Called by `TerminalCallbackBridge.denyAllPendingClipboardRequests()`

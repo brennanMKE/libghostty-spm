@@ -487,6 +487,6 @@ public final class InMemoryTerminalSession: @unchecked Sendable {
     }
 
     private static func tickApp(_ surface: ghostty_surface_t) {
-        ghostty_app_tick(ghostty_surface_app(surface))
+        TerminalTickScope.tick(ghostty_surface_app(surface))
     }
 }

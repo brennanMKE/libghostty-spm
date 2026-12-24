@@ -202,7 +202,9 @@ public final class TerminalSurface {
             return false
         }
         let result = action.withCString { cStr in
-            ghostty_surface_binding_action(s, cStr, UInt(action.utf8.count))
+            TerminalTickScope.performingHostAction {
+                ghostty_surface_binding_action(s, cStr, UInt(action.utf8.count))
+            }
         }
         TerminalDebugLog.log(
             .actions,
