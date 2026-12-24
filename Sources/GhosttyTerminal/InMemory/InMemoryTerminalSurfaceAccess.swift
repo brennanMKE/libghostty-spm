@@ -31,6 +31,12 @@ final class InMemoryTerminalSurfaceAccess: @unchecked Sendable {
     /// to be dropped, leaving the restored session showing only whatever the
     /// shell printed afterwards.
     private var operations = InMemoryTerminalPendingOperations()
+    /// Set while a surface parses an operation: `retiredSequence` from before
+    /// that operation was taken off the queue. Off the queue is not parsed.
+    private var finishedBeforeParse: Int?
+    /// Everything appended up to this one was parsed or dropped, and then the
+    /// alert gate moved: the alerts it raised are ticked out.
+    private var settledSequence = 0
     /// Bound on the bytes kept while no surface is attached: oldest bytes go
     /// first, matching what a terminal scrollback would have forgotten anyway.
     /// The next surface sees exactly this many; meanwhile up to twice as many
@@ -249,11 +255,12 @@ final class InMemoryTerminalSurfaceAccess: @unchecked Sendable {
     /// Returns false when output is still waiting for a surface to attach:
     /// that output is parsed only once the next surface attaches.
     ///
-    /// A drain block hands over at most `drainBatchLimit` operations, so one
-    /// barrier can land between two batches of earlier output; the wait goes
-    /// round until everything appended before it has left the queue. The
-    /// operation that left last did so in a block ahead of the barrier, so
-    /// its write has finished too.
+    /// The barrier alone proves nothing: a drain can start behind it, after
+    /// a full batch or after an alert hop, and be parsing the last operation
+    /// when this looks. So an operation counts only once its parse call has
+    /// returned, and the wait goes round until everything appended before it
+    /// counts. Output appended later doesn't hold it, but for replays directly
+    /// behind one it covers: they share its alert suppression.
     @discardableResult
     func waitForPendingOutput() -> Bool {
         condition.lock()
@@ -263,23 +270,24 @@ final class InMemoryTerminalSurfaceAccess: @unchecked Sendable {
             waitForOutputQueueBarrier()
             if Thread.isMainThread {
                 performOwedHop()
-            } else {
-                condition.lock()
-                while owedHop != nil {
-                    condition.wait()
-                }
-                condition.unlock()
             }
             condition.lock()
-            let attached = surface != nil
-            let done = operations.retiredSequence >= target && owedHop == nil
-            let empty = operations.isEmpty
-            condition.unlock()
-            if !attached {
-                return empty
+            if !Thread.isMainThread {
+                while owedHop != nil, settledSequence < target {
+                    condition.wait()
+                }
             }
-            if done {
+            let attached = surface != nil
+            let isParsing = finishedBeforeParse != nil
+            let done = (finishedBeforeParse ?? operations.retiredSequence) >= target
+            let settled = settledSequence >= target || (owedHop == nil && !suppressesAlerts)
+            condition.unlock()
+            if done, settled || !attached {
                 return true
+            }
+            // A surface being detached is still finishing its parse.
+            if !attached, !isParsing {
+                return false
             }
         }
     }
@@ -351,11 +359,13 @@ final class InMemoryTerminalSurfaceAccess: @unchecked Sendable {
             condition.unlock()
             return false
         }
+        let finished = operations.retiredSequence
         guard let operation = operations.popFirst() else {
             isDrainScheduled = false
             condition.unlock()
             return false
         }
+        finishedBeforeParse = finished
         activeOperations += 1
         var unseenStart: Int?
         let output: Data? = switch operation {
@@ -372,7 +382,7 @@ final class InMemoryTerminalSurfaceAccess: @unchecked Sendable {
         }
         condition.unlock()
 
-        defer { finishOperation() }
+        defer { finishOperation(isParse: true) }
         switch operation {
         case .write:
             if let output, !output.isEmpty { write(surface, output) }
@@ -434,6 +444,8 @@ final class InMemoryTerminalSurfaceAccess: @unchecked Sendable {
             }
         }
         owedHop = nil
+        // No parse is in flight while a hop is owed.
+        settledSequence = operations.retiredSequence
         condition.broadcast()
         if surface != nil {
             scheduleDrain()
@@ -480,8 +492,9 @@ final class InMemoryTerminalSurfaceAccess: @unchecked Sendable {
         return { handler(backlogged) }
     }
 
-    private func finishOperation() {
+    private func finishOperation(isParse: Bool = false) {
         condition.lock()
+        if isParse { finishedBeforeParse = nil }
         activeOperations -= 1
         if activeOperations == 0 {
             condition.broadcast()
